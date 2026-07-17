@@ -11,7 +11,7 @@ Visualizer Studio is a native Logic Pro Audio Unit v2 prototype for music visual
 
 The Master visualizer deliberately focuses on two source-native views: **Oscilloscope** for audio and **Piano roll** for MIDI. Source view chooses the correct one automatically. The oscilloscope draws the captured left/right waveform, so it remains still when the source is silent. The piano roll records note-on/note-off spans and sustain-pedal holds, then scrolls with Logic's transport beat/tempo callback. The right edge of its stage is the transport position, with no grid, playhead line, or stage labels. Pressing play or relocating transport clears old MIDI spans before the new timeline runs.
 
-Click a visual stage to select its source. The Track Settings sidebar gives each source its own visibility, visual color, sensitivity, size, rotation, and X/Y position. Stages can be directly dragged and intentionally overlap. They are transparent layers—only the canvas has a black backdrop—so a stage never paints a black card over assets below it. MIDI sources also support their own note shape or emoji; MIDI combined retains every selected source's individual visual treatment.
+Logic's supplied context name is used for each source when the host provides one. Click the actual waveform or MIDI note to select a source, or select it in the source list; either action immediately loads that source's settings. Click that selected visual again—or an empty part of the canvas—to deselect it and hide the editing border. This cleared state persists across live source-list refreshes until a source is selected again. The Track Settings sidebar gives each source its own visibility, visual color, sensitivity, size (up to 12×), rotation, and X/Y position; transform snap uses 24 px steps and 15° angles. Stages can be directly dragged and intentionally overlap. They are transparent layers—only the canvas has a black backdrop—so a stage never paints a black card over assets below it. MIDI history can retain 1/2/4/8 bars, the latest note/chord (including sustained overlaps), or the last 4/8/16/32/64/96 notes.
 
 ## Architecture
 
@@ -23,11 +23,11 @@ Click a visual stage to select its source. The Track Settings sidebar gives each
 | `VIZR: Visualizer Audio Source` | Track Audio FX | Transparent per-track waveform, peak/RMS, and stereo source. |
 | `VIZR: Visualizer MIDI Source` | MIDI FX | MIDI note, controller, expression source with pass-through output. |
 
-All components use `LogicSourceRegistry.h`, an in-process capture registry with non-blocking render writes and snapshot reads. This removes the previous standalone app / shared-memory discovery requirement.
+All components use `LogicSourceRegistry.h`, a user-private shared-memory capture registry with non-blocking render writes and snapshot reads. It works whether Logic hosts a source tap and the master view in one process or separate execution contexts.
 
 ## Download and install
 
-1. Download **`Visualizer-Studio-1.0.3-macOS.zip`** from the [latest release](https://github.com/santismo/visualizer-studio/releases/latest).
+1. Download the latest macOS release from the [project releases](https://github.com/santismo/visualizer-studio/releases/latest).
 2. Unzip it.
 3. Drag **Visualizer Studio.component** into `~/Library/Audio/Plug-Ins/Components`.
 4. Quit and reopen Logic so it rescans the plug-in.
