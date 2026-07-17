@@ -338,6 +338,9 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	_scaleSlider = [NSSlider sliderWithValue:1.0 minValue:0.25 maxValue:1.8 target:self action:@selector(changeScale:)];
 	_scaleSlider.continuous = YES;
 	[self addSubview:_scaleSlider];
+	_heightSlider = [NSSlider sliderWithValue:1.0 minValue:0.25 maxValue:1.8 target:self action:@selector(changeHeight:)];
+	_heightSlider.continuous = YES;
+	[self addSubview:_heightSlider];
 	_rotationSlider = [NSSlider sliderWithValue:0.0 minValue:-180.0 maxValue:180.0 target:self action:@selector(changeRotation:)];
 	_rotationSlider.continuous = YES;
 	[self addSubview:_rotationSlider];
@@ -347,6 +350,15 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	_positionYSlider = [NSSlider sliderWithValue:0.0 minValue:-600.0 maxValue:600.0 target:self action:@selector(changePosition:)];
 	_positionYSlider.continuous = YES;
 	[self addSubview:_positionYSlider];
+	_pianoRollBeatsSlider = [NSSlider sliderWithValue:8.0 minValue:2.0 maxValue:32.0 target:self action:@selector(changePianoRollBeats:)];
+	_pianoRollBeatsSlider.continuous = YES;
+	[self addSubview:_pianoRollBeatsSlider];
+	_scopeZoomSlider = [NSSlider sliderWithValue:1.0 minValue:1.0 maxValue:8.0 target:self action:@selector(changeScopeZoom:)];
+	_scopeZoomSlider.continuous = YES;
+	[self addSubview:_scopeZoomSlider];
+	_scopeLineWidthSlider = [NSSlider sliderWithValue:1.45 minValue:0.5 maxValue:4.0 target:self action:@selector(changeScopeLineWidth:)];
+	_scopeLineWidthSlider.continuous = YES;
+	[self addSubview:_scopeLineWidthSlider];
 	_randomButton = [[NSButton alloc] initWithFrame:NSZeroRect];
 	_randomButton.title = @"Smart arrange";
 	_randomButton.bezelStyle = NSBezelStyleTexturedRounded;
@@ -374,15 +386,24 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	_colorWell.action = @selector(changeColor:);
 	[_inspectorPanel addSubview:_colorWell];
 	_sensitivityLabel = [self inspectorLabel:@"SENSITIVITY"];
-	_sizeLabel = [self inspectorLabel:@"SIZE"];
+	_sizeLabel = [self inspectorLabel:@"WIDTH"];
+	_heightLabel = [self inspectorLabel:@"HEIGHT"];
 	_rotationLabel = [self inspectorLabel:@"ROTATION"];
-	_positionLabel = [self inspectorLabel:@"POSITION X / Y"];
+	_positionLabel = [self inspectorLabel:@"POSITION X"];
+	_positionYLabel = [self inspectorLabel:@"POSITION Y"];
+	_pianoRollBeatsLabel = [self inspectorLabel:@"TIME SPAN"];
+	_scopeZoomLabel = [self inspectorLabel:@"SCOPE TIME ZOOM"];
+	_scopeLineWidthLabel = [self inspectorLabel:@"SCOPE TRACE WEIGHT"];
 	_emojiLabel = [self inspectorLabel:@"MIDI NOTE SHAPE / EMOJI"];
 	[_inspectorPanel addSubview:_sensitivitySlider];
 	[_inspectorPanel addSubview:_scaleSlider];
+	[_inspectorPanel addSubview:_heightSlider];
 	[_inspectorPanel addSubview:_rotationSlider];
 	[_inspectorPanel addSubview:_positionXSlider];
 	[_inspectorPanel addSubview:_positionYSlider];
+	[_inspectorPanel addSubview:_pianoRollBeatsSlider];
+	[_inspectorPanel addSubview:_scopeZoomSlider];
+	[_inspectorPanel addSubview:_scopeLineWidthSlider];
 	[_inspectorPanel addSubview:_emojiMenu];
 	_resetTransformButton = [[NSButton alloc] initWithFrame:NSZeroRect];
 	_resetTransformButton.title = @"Reset transform";
@@ -399,6 +420,7 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	[_inspectorPanel addSubview:_sourceListScroll];
 	_trackMenu.hidden = YES;
 	_randomButton.hidden = YES;
+	_layoutMenu.hidden = YES;
 	_paletteMenu.hidden = YES;
 	_gainSlider.hidden = YES;
 	_hueSlider.hidden = YES;
@@ -418,8 +440,7 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	const CGFloat top = NSHeight(self.bounds) - 43.0;
 	_sourceMenu.frame = NSMakeRect(std::max(305.0, width - 895.0), top, 132.0, 26.0);
 	_viewMenu.frame = NSMakeRect(std::max(443.0, width - 757.0), top, 138.0, 26.0);
-	_layoutMenu.frame = NSMakeRect(std::max(587.0, width - 613.0), top, 126.0, 26.0);
-	_canvasMenu.frame = NSMakeRect(std::max(719.0, width - 481.0), top, 122.0, 26.0);
+	_canvasMenu.frame = NSMakeRect(std::max(587.0, width - 613.0), top, 122.0, 26.0);
 	_paletteMenu.frame = NSMakeRect(std::max(692.0, width - 488.0), top, 78.0, 26.0);
 	_randomButton.frame = NSMakeRect(width - 132.0, top, 112.0, 27.0);
 	_gainSlider.frame = NSMakeRect(76.0, 14.0, 150.0, 20.0);
@@ -436,17 +457,27 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	_colorWell.frame = NSMakeRect(panelWidth - inset - 48.0, panelHeight - 106.0, 48.0, 24.0);
 	_sensitivityLabel.frame = NSMakeRect(inset, panelHeight - 132.0, panelInnerWidth, 14.0);
 	_sensitivitySlider.frame = NSMakeRect(inset, panelHeight - 154.0, panelInnerWidth, 20.0);
-	_sizeLabel.frame = NSMakeRect(inset, panelHeight - 180.0, panelInnerWidth, 14.0);
-	_scaleSlider.frame = NSMakeRect(inset, panelHeight - 202.0, panelInnerWidth, 20.0);
+	const CGFloat halfControlWidth = (panelInnerWidth - 10.0) * 0.5;
+	_sizeLabel.frame = NSMakeRect(inset, panelHeight - 180.0, halfControlWidth, 14.0);
+	_heightLabel.frame = NSMakeRect(inset + halfControlWidth + 10.0, panelHeight - 180.0, halfControlWidth, 14.0);
+	_scaleSlider.frame = NSMakeRect(inset, panelHeight - 202.0, halfControlWidth, 20.0);
+	_heightSlider.frame = NSMakeRect(inset + halfControlWidth + 10.0, panelHeight - 202.0, halfControlWidth, 20.0);
 	_rotationLabel.frame = NSMakeRect(inset, panelHeight - 228.0, panelInnerWidth, 14.0);
 	_rotationSlider.frame = NSMakeRect(inset, panelHeight - 250.0, panelInnerWidth, 20.0);
-	_positionLabel.frame = NSMakeRect(inset, panelHeight - 276.0, panelInnerWidth, 14.0);
-	_positionXSlider.frame = NSMakeRect(inset, panelHeight - 298.0, panelInnerWidth, 18.0);
-	_positionYSlider.frame = NSMakeRect(inset, panelHeight - 318.0, panelInnerWidth, 18.0);
-	_emojiLabel.frame = NSMakeRect(inset, panelHeight - 344.0, panelInnerWidth, 14.0);
-	_emojiMenu.frame = NSMakeRect(inset, panelHeight - 368.0, panelInnerWidth, 25.0);
-	_resetTransformButton.frame = NSMakeRect(inset, panelHeight - 398.0, panelInnerWidth, 26.0);
-	_sourceListScroll.frame = NSMakeRect(inset, 14.0, panelInnerWidth, std::max(92.0, panelHeight - 424.0));
+	_positionLabel.frame = NSMakeRect(inset, panelHeight - 276.0, halfControlWidth, 14.0);
+	_positionYLabel.frame = NSMakeRect(inset + halfControlWidth + 10.0, panelHeight - 276.0, halfControlWidth, 14.0);
+	_positionXSlider.frame = NSMakeRect(inset, panelHeight - 298.0, halfControlWidth, 18.0);
+	_positionYSlider.frame = NSMakeRect(inset + halfControlWidth + 10.0, panelHeight - 298.0, halfControlWidth, 18.0);
+	_pianoRollBeatsLabel.frame = NSMakeRect(inset, panelHeight - 324.0, panelInnerWidth, 14.0);
+	_pianoRollBeatsSlider.frame = NSMakeRect(inset, panelHeight - 346.0, panelInnerWidth, 20.0);
+	_scopeZoomLabel.frame = NSMakeRect(inset, panelHeight - 324.0, panelInnerWidth, 14.0);
+	_scopeZoomSlider.frame = NSMakeRect(inset, panelHeight - 346.0, panelInnerWidth, 20.0);
+	_scopeLineWidthLabel.frame = NSMakeRect(inset, panelHeight - 372.0, panelInnerWidth, 14.0);
+	_scopeLineWidthSlider.frame = NSMakeRect(inset, panelHeight - 394.0, panelInnerWidth, 20.0);
+	_emojiLabel.frame = NSMakeRect(inset, panelHeight - 372.0, panelInnerWidth, 14.0);
+	_emojiMenu.frame = NSMakeRect(inset, panelHeight - 397.0, panelInnerWidth, 25.0);
+	_resetTransformButton.frame = NSMakeRect(inset, panelHeight - 430.0, panelInnerWidth, 26.0);
+	_sourceListScroll.frame = NSMakeRect(inset, 14.0, panelInnerWidth, std::max(92.0, panelHeight - 456.0));
 }
 
 - (void)changeControl:(id)sender
@@ -500,28 +531,59 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 
 - (void)syncSelectedSourceControls
 {
-	if (self.selectedSourceID == 0) { return; }
+	const BOOL hasSelection = self.selectedSourceID != 0;
+	const NSArray<NSControl*>* sourceControls = @[ self.visibilityButton, self.colorWell, self.sensitivitySlider,
+		self.scaleSlider, self.heightSlider, self.rotationSlider, self.positionXSlider, self.positionYSlider,
+		self.pianoRollBeatsSlider, self.scopeZoomSlider, self.scopeLineWidthSlider, self.emojiMenu, self.resetTransformButton ];
+	for (NSControl* control in sourceControls) { control.enabled = hasSelection; }
+	if (!hasSelection) {
+		self.selectedSourceLabel.stringValue = @"No source selected";
+		self.sensitivityLabel.stringValue = @"AMPLITUDE / NOTE VELOCITY";
+		self.pianoRollBeatsLabel.hidden = YES;
+		self.pianoRollBeatsSlider.hidden = YES;
+		self.scopeZoomLabel.hidden = YES;
+		self.scopeZoomSlider.hidden = YES;
+		self.scopeLineWidthLabel.hidden = YES;
+		self.scopeLineWidthSlider.hidden = YES;
+		self.emojiLabel.hidden = YES;
+		self.emojiMenu.hidden = YES;
+		return;
+	}
 	VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
 	for (NSUInteger index = 0; index < self.trackMenuIDs.count; ++index) {
 		if (self.trackMenuIDs[index].unsignedLongLongValue == self.selectedSourceID) { [self.trackMenu selectItemAtIndex:index]; break; }
 	}
+	BOOL selectedMIDI = NO;
+	for (const auto& source : visualizer::logic::gRegistry.snapshots()) {
+		if (source.id == self.selectedSourceID) { selectedMIDI = VIZRIsMIDI(source); break; }
+	}
 	self.sensitivitySlider.doubleValue = settings.sensitivity;
-	self.scaleSlider.doubleValue = settings.scale;
+	self.scaleSlider.doubleValue = settings.widthScale;
+	self.heightSlider.doubleValue = settings.heightScale;
 	self.rotationSlider.doubleValue = settings.rotation;
 	self.positionXSlider.doubleValue = settings.offsetX;
 	self.positionYSlider.doubleValue = settings.offsetY;
+	self.pianoRollBeatsSlider.doubleValue = settings.pianoRollBeats;
+	self.scopeZoomSlider.doubleValue = settings.scopeZoom;
+	self.scopeLineWidthSlider.doubleValue = settings.scopeLineWidth;
 	self.visibilityButton.state = settings.visible ? NSControlStateValueOn : NSControlStateValueOff;
 	self.colorWell.color = settings.color ?: VIZRColor(static_cast<NSUInteger>(self.selectedSourceID), self.hueSlider.doubleValue, self.paletteMenu.indexOfSelectedItem);
 	NSInteger noteStyleIndex = settings.noteShape;
 	if (settings.noteShape == VIZRNoteTrackEmoji && settings.emojiIndex >= 0) { noteStyleIndex = 8 + settings.emojiIndex; }
 	[self.emojiMenu selectItemAtIndex:noteStyleIndex];
 	self.selectedSourceLabel.stringValue = self.trackMenu.titleOfSelectedItem ?: @"Selected source";
-	BOOL selectedMIDI = NO;
-	for (const auto& source : visualizer::logic::gRegistry.snapshots()) {
-		if (source.id == self.selectedSourceID) { selectedMIDI = VIZRIsMIDI(source); break; }
-	}
+	self.sensitivityLabel.stringValue = selectedMIDI ? @"NOTE VELOCITY" : @"AMPLITUDE";
+	self.pianoRollBeatsLabel.stringValue = [NSString stringWithFormat:@"TIME SPAN · %.0f BEATS", settings.pianoRollBeats];
+	self.scopeZoomLabel.stringValue = [NSString stringWithFormat:@"SCOPE TIME ZOOM · %.1fx", settings.scopeZoom];
+	self.scopeLineWidthLabel.stringValue = [NSString stringWithFormat:@"SCOPE TRACE WEIGHT · %.1f", settings.scopeLineWidth];
+	self.pianoRollBeatsLabel.hidden = !selectedMIDI;
+	self.pianoRollBeatsSlider.hidden = !selectedMIDI;
 	self.emojiLabel.hidden = !selectedMIDI;
 	self.emojiMenu.hidden = !selectedMIDI;
+	self.scopeZoomLabel.hidden = selectedMIDI;
+	self.scopeZoomSlider.hidden = selectedMIDI;
+	self.scopeLineWidthLabel.hidden = selectedMIDI;
+	self.scopeLineWidthSlider.hidden = selectedMIDI;
 }
 
 - (std::uint64_t)sourceIDForControl:(NSControl*)control
@@ -566,7 +628,9 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 		NSUInteger trackIndex = 0;
 		for (const auto& source : sources) {
 			if (VIZRIsMaster(source)) { continue; }
-			if (self.trackMenuIDs[trackIndex].unsignedLongLongValue != source.id) { unchanged = false; break; }
+			NSMenuItem* currentItem = [self.trackMenu itemAtIndex:trackIndex];
+			if (self.trackMenuIDs[trackIndex].unsignedLongLongValue != source.id ||
+				![currentItem.title isEqualToString:VIZRSourceName(source)]) { unchanged = false; break; }
 			++trackIndex;
 		}
 	}
@@ -583,6 +647,12 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 		[self.trackMenu addItemWithTitle:@"Track: waiting…"];
 		self.selectedSourceID = 0;
 		[self refreshInspectorSourceList:sources];
+		return;
+	}
+	if (previous == 0) {
+		self.selectedSourceID = 0;
+		[self refreshInspectorSourceList:sources];
+		[self syncSelectedSourceControls];
 		return;
 	}
 	NSUInteger selected = 0;
@@ -628,7 +698,13 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 
 - (void)changeScale:(id)sender
 {
-	if (self.selectedSourceID != 0) { [self settingsForSourceID:self.selectedSourceID].scale = self.scaleSlider.doubleValue; }
+	if (self.selectedSourceID != 0) { [self settingsForSourceID:self.selectedSourceID].widthScale = self.scaleSlider.doubleValue; }
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeHeight:(id)sender
+{
+	if (self.selectedSourceID != 0) { [self settingsForSourceID:self.selectedSourceID].heightScale = self.heightSlider.doubleValue; }
 	[self setNeedsDisplay:YES];
 }
 
@@ -654,6 +730,36 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	[self setNeedsDisplay:YES];
 }
 
+- (void)changePianoRollBeats:(id)sender
+{
+	if (self.selectedSourceID != 0) {
+		VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+		settings.pianoRollBeats = self.pianoRollBeatsSlider.doubleValue;
+		self.pianoRollBeatsLabel.stringValue = [NSString stringWithFormat:@"TIME SPAN · %.0f BEATS", settings.pianoRollBeats];
+	}
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeScopeZoom:(id)sender
+{
+	if (self.selectedSourceID != 0) {
+		VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+		settings.scopeZoom = self.scopeZoomSlider.doubleValue;
+		self.scopeZoomLabel.stringValue = [NSString stringWithFormat:@"SCOPE TIME ZOOM · %.1fx", settings.scopeZoom];
+	}
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeScopeLineWidth:(id)sender
+{
+	if (self.selectedSourceID != 0) {
+		VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+		settings.scopeLineWidth = self.scopeLineWidthSlider.doubleValue;
+		self.scopeLineWidthLabel.stringValue = [NSString stringWithFormat:@"SCOPE TRACE WEIGHT · %.1f", settings.scopeLineWidth];
+	}
+	[self setNeedsDisplay:YES];
+}
+
 - (void)changeVisibility:(NSButton*)sender
 {
 	const std::uint64_t sourceID = sender == self.visibilityButton ? self.selectedSourceID : [self sourceIDForControl:sender];
@@ -669,7 +775,8 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 {
 	if (self.selectedSourceID == 0) { return; }
 	VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
-	settings.scale = 1.0;
+	settings.widthScale = 1.0;
+	settings.heightScale = 1.0;
 	settings.offsetX = 0.0;
 	settings.offsetY = 0.0;
 	settings.rotation = 0.0;
@@ -696,9 +803,8 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 - (NSRect)transformedTile:(NSRect)tile sourceID:(std::uint64_t)sourceID
 {
 	VIZRSourceSettings* settings = [self settingsForSourceID:sourceID];
-	const CGFloat scale = settings.scale;
-	const CGFloat width = tile.size.width * scale;
-	const CGFloat height = tile.size.height * scale;
+	const CGFloat width = tile.size.width * settings.widthScale;
+	const CGFloat height = tile.size.height * settings.heightScale;
 	return NSMakeRect(NSMidX(tile) - width * 0.5 + settings.offsetX, NSMidY(tile) - height * 0.5 + settings.offsetY, width, height);
 }
 
@@ -832,7 +938,11 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 			return;
 		}
 	}
-	[super mouseDown:event];
+	// Clicking empty canvas intentionally clears the active stage and its outline.
+	self.draggingSourceID = 0;
+	self.selectedSourceID = 0;
+	[self syncSelectedSourceControls];
+	[self setNeedsDisplay:YES];
 }
 
 - (void)mouseDragged:(NSEvent*)event
@@ -930,24 +1040,31 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 {
 	if (VIZRIsMIDI(source) && style != VIZRVisualPianoRoll) { style = VIZRVisualPianoRoll; }
 	if (!VIZRIsMIDI(source) && style != VIZRVisualOscilloscope) { style = VIZRVisualOscilloscope; }
-	const CGFloat sourceSensitivity = [self settingsForSourceID:source.id].sensitivity;
-	const CGFloat audioSensitivity = VIZRIsMIDI(source) ? 1.0 : [self settingsForSourceID:source.id].sensitivity;
+	VIZRSourceSettings* visualSettings = [self settingsForSourceID:source.id];
+	const CGFloat sourceSensitivity = visualSettings.sensitivity;
+	const CGFloat audioSensitivity = VIZRIsMIDI(source) ? 1.0 : visualSettings.sensitivity;
 	Spectrum spectrum = VIZRSpectrumFor(source);
 	if (!VIZRIsMIDI(source)) {
 		for (float& value : spectrum) { value = std::clamp(value * static_cast<float>(audioSensitivity), 0.0F, 1.0F); }
 	}
 	if (style == VIZRVisualOscilloscope) {
-		[[NSColor colorWithWhite:0.20 alpha:0.52] setStroke];
-		NSBezierPath* axis = [NSBezierPath bezierPath]; [axis moveToPoint:NSMakePoint(visual.origin.x, NSMidY(visual))]; [axis lineToPoint:NSMakePoint(NSMaxX(visual), NSMidY(visual))]; axis.lineWidth = 0.6; [axis stroke];
+		[[NSColor colorWithWhite:0.20 alpha:0.34] setStroke];
+		NSBezierPath* axis = [NSBezierPath bezierPath]; [axis moveToPoint:NSMakePoint(visual.origin.x, NSMidY(visual))]; [axis lineToPoint:NSMakePoint(NSMaxX(visual), NSMidY(visual))]; axis.lineWidth = 0.5; [axis stroke];
+		const CGFloat scopeZoom = std::clamp(visualSettings.scopeZoom, 1.0, 8.0);
+		const CGFloat visibleFraction = 1.0 / scopeZoom;
+		const CGFloat startFraction = (1.0 - visibleFraction) * 0.5;
+		const CGFloat traceWeight = std::clamp(visualSettings.scopeLineWidth, 0.5, 4.0);
 		for (NSUInteger channel = 0; channel < 2; ++channel) {
 			const auto& values = channel == 0 ? source.waveformLeft : source.waveformRight;
 			NSBezierPath* path = [NSBezierPath bezierPath];
 			for (std::size_t point = 0; point < values.size(); ++point) {
+				const CGFloat fraction = startFraction + visibleFraction * point / static_cast<CGFloat>(values.size() - 1);
+				const std::size_t sample = std::min(values.size() - 1, static_cast<std::size_t>(std::llround(fraction * (values.size() - 1))));
 				const CGFloat x = visual.origin.x + visual.size.width * point / static_cast<CGFloat>(values.size() - 1);
-				const CGFloat y = NSMidY(visual) + std::clamp(values[point] * static_cast<float>(audioSensitivity), -1.0F, 1.0F) * visual.size.height * 0.40;
+				const CGFloat y = NSMidY(visual) + std::clamp(values[sample] * static_cast<float>(audioSensitivity), -1.0F, 1.0F) * visual.size.height * 0.40;
 				point == 0 ? [path moveToPoint:NSMakePoint(x, y)] : [path lineToPoint:NSMakePoint(x, y)];
 			}
-			[[accent colorWithAlphaComponent:channel == 0 ? 0.96 : 0.42] setStroke]; path.lineWidth = channel == 0 ? 1.45 : 0.9; [path stroke];
+			[[accent colorWithAlphaComponent:channel == 0 ? 0.96 : 0.42] setStroke]; path.lineWidth = channel == 0 ? traceWeight : std::max(0.5, traceWeight * 0.62); [path stroke];
 		}
 		return;
 	}
@@ -1104,7 +1221,8 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 	// position scrolls with Logic transport and their width is real note duration.
 	constexpr NSInteger firstNote = 36;
 	constexpr NSInteger visibleNotes = 48;
-	constexpr double beatsVisible = 8.0;
+	const std::uint64_t timeSpanSourceID = source.id == kVIZRCombinedMIDIID && self.selectedSourceID != 0 ? self.selectedSourceID : source.id;
+	const double beatsVisible = std::clamp(static_cast<double>([self settingsForSourceID:timeSpanSourceID].pianoRollBeats), 2.0, 32.0);
 	const double currentBeat = source.transportBeat;
 	// The right edge is the transport playhead. Notes arrive there and travel
 	// left, without an additional playhead line or grid drawn over the roll.
@@ -1124,10 +1242,9 @@ NSBezierPath* VIZRCanvasPath(NSRect canvas, NSInteger kind)
 		NSColor* noteAccent = source.id == kVIZRCombinedMIDIID ? [self accentForSourceID:spanSourceID fallbackIndex:static_cast<NSUInteger>(spanSourceID % 13U)] : accent;
 		NSRect noteRect = NSMakeRect(x, y, std::max(2.0, right - x), std::max(1.5, rowHeight - 2.0));
 		if (source.id == kVIZRCombinedMIDIID) {
-			const CGFloat scale = sourceSettings.scale;
-			noteRect = NSMakeRect(NSMidX(visual) + (noteRect.origin.x - NSMidX(visual)) * scale + sourceSettings.offsetX,
-				NSMidY(visual) + (noteRect.origin.y - NSMidY(visual)) * scale + sourceSettings.offsetY,
-				noteRect.size.width * scale, noteRect.size.height * scale);
+			noteRect = NSMakeRect(NSMidX(visual) + (noteRect.origin.x - NSMidX(visual)) * sourceSettings.widthScale + sourceSettings.offsetX,
+				NSMidY(visual) + (noteRect.origin.y - NSMidY(visual)) * sourceSettings.heightScale + sourceSettings.offsetY,
+				noteRect.size.width * sourceSettings.widthScale, noteRect.size.height * sourceSettings.heightScale);
 		}
 		NSInteger shape = sourceSettings.noteShape;
 		if (shape == VIZRNoteRandomShape) {
