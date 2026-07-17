@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>VisualizerLogicSuite</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.vizr.visualizer.logic-suite</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Visualizer Studio</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.6.0</string>
+    <key>CFBundleVersion</key>
+    <string>6</string>
+    <key>AudioComponents</key>
+    <array>
+        <dict>
+            <key>description</key>
+            <string>In-process per-track audio visualizer source</string>
+            <key>factoryFunction</key>
+            <string>VisualizerAudioSourceFactory</string>
+            <key>manufacturer</key>
+            <string>VIZR</string>
+            <key>name</key>
+            <string>VIZR: Visualizer Audio Source</string>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>subtype</key>
+            <string>VZAS</string>
+            <key>tags</key>
+            <array><string>Effects</string><string>Metering</string><string>Visualizer</string></array>
+            <key>type</key>
+            <string>aufx</string>
+            <key>version</key>
+            <integer>393216</integer>
+        </dict>
+        <dict>
+            <key>description</key>
+            <string>In-process per-track MIDI visualizer source</string>
+            <key>factoryFunction</key>
+            <string>VisualizerMIDISourceFactory</string>
+            <key>manufacturer</key>
+            <string>VIZR</string>
+            <key>name</key>
+            <string>VIZR: Visualizer MIDI Source</string>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>subtype</key>
+            <string>VZMS</string>
+            <key>tags</key>
+            <array><string>MIDI</string><string>Visualizer</string></array>
+            <key>type</key>
+            <string>aumi</string>
+            <key>version</key>
+            <integer>393216</integer>
+        </dict>
+        <dict>
+            <key>description</key>
+            <string>Master-output visualizer studio</string>
+            <key>factoryFunction</key>
+            <string>VisualizerStudioMasterFactory</string>
+            <key>manufacturer</key>
+            <string>VIZR</string>
+            <key>name</key>
+            <string>VIZR: Visualizer Studio</string>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>subtype</key>
+            <string>VZVS</string>
+            <key>tags</key>
+            <array><string>Effects</string><string>Visualizer</string></array>
+            <key>type</key>
+            <string>aufx</string>
+            <key>version</key>
+            <integer>393216</integer>
+        </dict>
+    </array>
+</dict>
+</plist>

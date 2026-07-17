@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>AudioComponents</key>
+    <array>
+        <dict>
+            <key>description</key>
+            <string>Transparent per-track audio analysis tap</string>
+            <key>factoryFunction</key>
+            <string>VisualizerAudioTapFactory</string>
+            <key>manufacturer</key>
+            <string>VIZR</string>
+            <key>name</key>
+            <string>VIZR: Visualizer Audio Tap</string>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>subtype</key>
+            <string>VTap</string>
+            <key>tags</key>
+            <array>
+                <string>Effects</string>
+                <string>Metering</string>
+                <string>Visualizer</string>
+            </array>
+            <key>type</key>
+            <string>aufx</string>
+            <key>version</key>
+            <integer>262144</integer>
+        </dict>
+    </array>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>VisualizerAudioTap</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.visualizer.logic.audio-tap</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Visualizer Audio Tap</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.5.0</string>
+    <key>CFBundleVersion</key>
+    <string>5</string>
+</dict>
+</plist>

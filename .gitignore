@@ -1,0 +1,13 @@
+# Local builds and deliverables
+.build/
+build/
+outputs/
+work/
+
+# macOS / Xcode
+.DS_Store
+DerivedData/
+*.xcuserstate
+
+# SwiftPM
+.swiftpm/

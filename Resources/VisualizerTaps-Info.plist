@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>VisualizerTaps</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.visualizer.logic.taps</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Visualizer Taps</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.0</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>AudioComponents</key>
+    <array>
+        <dict>
+            <key>type</key>
+            <string>aufx</string>
+            <key>subtype</key>
+            <string>VTap</string>
+            <key>manufacturer</key>
+            <string>VIZR</string>
+            <key>name</key>
+            <string>VIZR: Visualizer Audio Tap</string>
+            <key>description</key>
+            <string>Transparent per-track audio analysis tap</string>
+            <key>factoryFunction</key>
+            <string>VisualizerAudioTapFactory</string>
+            <key>version</key>
+            <integer>131072</integer>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>tags</key>
+            <array>
+                <string>Effects</string>
+                <string>Metering</string>
+                <string>Visualizer</string>
+            </array>
+        </dict>
+        <dict>
+            <key>type</key>
+            <string>aumi</string>
+            <key>subtype</key>
+            <string>VMID</string>
+            <key>manufacturer</key>
+            <string>VIZR</string>
+            <key>name</key>
+            <string>VIZR: Visualizer MIDI Tap</string>
+            <key>description</key>
+            <string>Pass-through MIDI activity tap</string>
+            <key>factoryFunction</key>
+            <string>VisualizerMIDITapFactory</string>
+            <key>version</key>
+            <integer>131072</integer>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>tags</key>
+            <array>
+                <string>MIDI</string>
+                <string>Visualizer</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

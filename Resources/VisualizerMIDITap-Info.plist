@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>AudioComponents</key>
+    <array>
+        <dict>
+            <key>description</key>
+            <string>Pass-through MIDI activity tap</string>
+            <key>factoryFunction</key>
+            <string>VisualizerMIDITapFactory</string>
+            <key>manufacturer</key>
+            <string>VIZR</string>
+            <key>name</key>
+            <string>VIZR: Visualizer MIDI Tap</string>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>subtype</key>
+            <string>VMID</string>
+            <key>tags</key>
+            <array>
+                <string>MIDI</string>
+                <string>Visualizer</string>
+            </array>
+            <key>type</key>
+            <string>aumi</string>
+            <key>version</key>
+            <integer>262144</integer>
+        </dict>
+    </array>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>VisualizerMIDITap</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.visualizer.logic.midi-tap</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Visualizer MIDI Tap</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.5.0</string>
+    <key>CFBundleVersion</key>
+    <string>5</string>
+</dict>
+</plist>
