@@ -25,6 +25,13 @@ Click a visual stage to select its source. The Track Settings sidebar gives each
 
 All components use `LogicSourceRegistry.h`, an in-process capture registry with non-blocking render writes and snapshot reads. This removes the previous standalone app / shared-memory discovery requirement.
 
+## Download and install
+
+1. Download **`Visualizer-Studio-1.0.3-macOS.zip`** from the [latest release](https://github.com/santismo/visualizer-studio/releases/latest).
+2. Unzip it.
+3. Drag **Visualizer Studio.component** into `~/Library/Audio/Plug-Ins/Components`.
+4. Quit and reopen Logic so it rescans the plug-in.
+
 ## Build
 
 Requirements: macOS, Xcode Command Line Tools, and Xcode's Audio Unit SDK dependencies. The build script fetches Apple's AudioUnitSDK into a local ignored `work/` directory when needed.
@@ -33,9 +40,7 @@ Requirements: macOS, Xcode Command Line Tools, and Xcode's Audio Unit SDK depend
 zsh scripts/build-logic-plugin.sh
 ```
 
-The result is `build/Visualizer Studio.component`.
-
-To install it locally:
+The result is `build/Visualizer Studio.component`. To install a build from source:
 
 ```zsh
 ditto "build/Visualizer Studio.component" "$HOME/Library/Audio/Plug-Ins/Components/Visualizer Studio.component"
