@@ -127,18 +127,18 @@ public:
 	OSStatus SetProperty(AudioUnitPropertyID propertyID, AudioUnitScope scope, AudioUnitElement element,
 		const void* data, UInt32 dataSize) override
 	{
-		const OSStatus result = AUEffectBase::SetProperty(propertyID, scope, element, data, dataSize);
-		if (result != noErr || scope != kAudioUnitScope_Global || element != 0 || dataSize != sizeof(CFStringRef)) {
-			return result;
+		if (scope == kAudioUnitScope_Global && element == 0 && data != nullptr && dataSize == sizeof(CFStringRef) &&
+			(propertyID == kAudioUnitProperty_ContextName || propertyID == kAudioUnitProperty_NickName)) {
+			const auto name = *static_cast<CFStringRef const*>(data);
+			if (propertyID == kAudioUnitProperty_ContextName) {
+				hasContextName_ = name != nullptr;
+				updateLabel(telemetry_, name);
+			} else if (!hasContextName_) {
+				updateLabel(telemetry_, name);
+			}
+			return noErr;
 		}
-		const auto name = *static_cast<CFStringRef const*>(data);
-		if (propertyID == kAudioUnitProperty_ContextName) {
-			hasContextName_ = name != nullptr;
-			updateLabel(telemetry_, name);
-		} else if (propertyID == kAudioUnitProperty_NickName && !hasContextName_) {
-			updateLabel(telemetry_, name);
-		}
-		return result;
+		return AUEffectBase::SetProperty(propertyID, scope, element, data, dataSize);
 	}
 
 private:
@@ -209,18 +209,18 @@ public:
 			std::memcpy(&outputCallback_, data, sizeof(outputCallback_));
 			return noErr;
 		}
-		const OSStatus result = AUBase::SetProperty(propertyID, scope, element, data, dataSize);
-		if (result != noErr || scope != kAudioUnitScope_Global || element != 0 || dataSize != sizeof(CFStringRef)) {
-			return result;
+		if (scope == kAudioUnitScope_Global && element == 0 && data != nullptr && dataSize == sizeof(CFStringRef) &&
+			(propertyID == kAudioUnitProperty_ContextName || propertyID == kAudioUnitProperty_NickName)) {
+			const auto name = *static_cast<CFStringRef const*>(data);
+			if (propertyID == kAudioUnitProperty_ContextName) {
+				hasContextName_ = name != nullptr;
+				updateLabel(telemetry_, name);
+			} else if (!hasContextName_) {
+				updateLabel(telemetry_, name);
+			}
+			return noErr;
 		}
-		const auto name = *static_cast<CFStringRef const*>(data);
-		if (propertyID == kAudioUnitProperty_ContextName) {
-			hasContextName_ = name != nullptr;
-			updateLabel(telemetry_, name);
-		} else if (propertyID == kAudioUnitProperty_NickName && !hasContextName_) {
-			updateLabel(telemetry_, name);
-		}
-		return result;
+		return AUBase::SetProperty(propertyID, scope, element, data, dataSize);
 	}
 
 	OSStatus Render(AudioUnitRenderActionFlags&, const AudioTimeStamp& timeStamp, UInt32) AUSDK_RTSAFE override

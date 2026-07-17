@@ -1,13 +1,21 @@
 #pragma once
 
-// In-process analysis transport shared by every component in Visualizer Studio.component.
-// It intentionally carries real audio and MIDI observations, not synthesized animation data.
+// Shared-memory analysis transport used by the Logic master and source taps.
+// Logic is free to host an AU renderer and its Cocoa view in separate execution
+// contexts, so a C++ static alone is not a reliable bridge between them.
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace visualizer::logic {
@@ -53,6 +61,7 @@ struct SourceSnapshot {
 	std::uint32_t channels{};
 	std::uint32_t type{};
 	std::uint64_t frames{};
+	std::uint64_t session{};
 	bool active{};
 	std::array<char, kLabelCapacity> label{};
 	std::array<float, kWaveformSize> waveformLeft{};
@@ -71,9 +80,12 @@ struct SourceSnapshot {
 	std::uint64_t midiEventCount{};
 };
 
-struct SourceSlot {
-	std::atomic<std::uint32_t> sequence{ 0 };
-	mutable std::atomic_flag writeInProgress = ATOMIC_FLAG_INIT;
+struct alignas(8) SourceSlot {
+	// Atomic references are used because this plain-data struct is mapped into
+	// multiple Logic execution contexts. No component-local C++ atomics live in
+	// the shared page.
+	std::uint32_t sequence{};
+	std::uint32_t writeInProgress{};
 	std::uint32_t active{};
 	std::uint64_t id{};
 	float peak{};
@@ -81,6 +93,7 @@ struct SourceSlot {
 	std::uint32_t channels{};
 	std::uint32_t type{};
 	std::uint64_t frames{};
+	std::uint64_t session{};
 	std::array<char, kLabelCapacity> label{};
 	std::array<float, kWaveformSize> waveformLeft{};
 	std::array<float, kWaveformSize> waveformRight{};
@@ -98,32 +111,94 @@ struct SourceSlot {
 	std::uint64_t midiEventCount{};
 };
 
+struct alignas(8) SharedRegistryHeader {
+	std::uint32_t magic{};
+	std::uint32_t version{};
+	std::uint32_t slotCount{};
+	std::uint32_t initializationState{}; // 0/2 ready, 1 initializing
+	std::uint32_t nextSlot{};
+	std::uint32_t reserved{};
+	std::uint64_t nextID{ 1 };
+	std::uint64_t activeSession{ 1 };
+};
+
+struct alignas(8) SharedRegistryPage {
+	SharedRegistryHeader header{};
+	std::array<SourceSlot, kMaxSources> slots{};
+};
+
+constexpr char kSharedRegistryPathFormat[] = "/tmp/vizr-logic-%u-v5.bin";
+constexpr std::uint32_t kSharedRegistryMagic = 0x565A4C52; // VZLR
+constexpr std::uint32_t kSharedRegistryVersion = 5;
+
+inline bool VIZRTryLockSlot(SourceSlot& slot) noexcept
+{
+	std::atomic_ref<std::uint32_t> lock(slot.writeInProgress);
+	std::uint32_t expected = 0;
+	return lock.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed);
+}
+
+inline void VIZRUnlockSlot(SourceSlot& slot) noexcept
+{
+	std::atomic_ref<std::uint32_t>(slot.writeInProgress).store(0, std::memory_order_release);
+}
+
+inline std::atomic_ref<std::uint32_t> VIZRSlotSequence(SourceSlot& slot) noexcept
+{
+	return std::atomic_ref<std::uint32_t>(slot.sequence);
+}
+
 class Registry {
 public:
+	Registry() { attach(); }
+	~Registry()
+	{
+		if (mappedPage_ != nullptr) { munmap(mappedPage_, sizeof(SharedRegistryPage)); }
+		if (fd_ >= 0) { close(fd_); }
+	}
+	Registry(const Registry&) = delete;
+	Registry& operator=(const Registry&) = delete;
+
 	std::uint32_t acquireSlot()
 	{
-		return nextSlot_.fetch_add(1, std::memory_order_relaxed) % kMaxSources;
+		std::atomic_ref<std::uint32_t> nextSlot(page_->header.nextSlot);
+		return nextSlot.fetch_add(1, std::memory_order_relaxed) % kMaxSources;
 	}
 
 	std::uint64_t acquireID(SignalType type)
 	{
-		const auto sequence = nextID_.fetch_add(1, std::memory_order_relaxed);
+		std::atomic_ref<std::uint64_t> nextID(page_->header.nextID);
+		const auto sequence = nextID.fetch_add(1, std::memory_order_relaxed);
 		return (static_cast<std::uint64_t>(type) << 60U) | sequence;
 	}
 
-	SourceSlot& slot(std::uint32_t index) { return slots_[index % kMaxSources]; }
+	std::uint64_t beginMasterSession()
+	{
+		std::atomic_ref<std::uint64_t> activeSession(page_->header.activeSession);
+		return activeSession.fetch_add(1, std::memory_order_acq_rel) + 1;
+	}
+
+	std::uint64_t activeSession() const
+	{
+		return std::atomic_ref<std::uint64_t>(page_->header.activeSession).load(std::memory_order_acquire);
+	}
+
+	SourceSlot& slot(std::uint32_t index) { return page_->slots[index % kMaxSources]; }
+	bool usesSharedMemory() const noexcept { return mappedPage_ != nullptr; }
 
 	std::vector<SourceSnapshot> snapshots() const
 	{
 		std::vector<SourceSnapshot> results;
 		results.reserve(kMaxSources);
-		for (const auto& slot : slots_) {
-			// A failed try-lock simply skips this refresh. That is preferable to a
-			// non-atomic bulk copy racing the render thread, and never blocks audio.
-			if (slot.writeInProgress.test_and_set(std::memory_order_acquire)) { continue; }
-			const auto before = slot.sequence.load(std::memory_order_acquire);
+		const std::uint64_t activeSession = this->activeSession();
+		for (const auto& readOnlySlot : page_->slots) {
+			auto& slot = const_cast<SourceSlot&>(readOnlySlot);
+			// UI reads take this short lock only once per display frame. A source
+			// writer simply skips that one telemetry buffer rather than blocking audio.
+			if (!VIZRTryLockSlot(slot)) { continue; }
+			const auto before = VIZRSlotSequence(slot).load(std::memory_order_acquire);
 			if (before == 0 || (before & 1U) != 0U) {
-				slot.writeInProgress.clear(std::memory_order_release);
+				VIZRUnlockSlot(slot);
 				continue;
 			}
 			SourceSnapshot snapshot;
@@ -134,6 +209,7 @@ public:
 			snapshot.channels = slot.channels;
 			snapshot.type = slot.type;
 			snapshot.frames = slot.frames;
+			snapshot.session = slot.session;
 			snapshot.label = slot.label;
 			snapshot.waveformLeft = slot.waveformLeft;
 			snapshot.waveformRight = slot.waveformRight;
@@ -149,17 +225,84 @@ public:
 			snapshot.pitchBend = slot.pitchBend;
 			snapshot.aftertouch = slot.aftertouch;
 			snapshot.midiEventCount = slot.midiEventCount;
-			const auto after = slot.sequence.load(std::memory_order_acquire);
-			slot.writeInProgress.clear(std::memory_order_release);
-			if (before == after && snapshot.active && snapshot.id != 0) { results.push_back(snapshot); }
+			const auto after = VIZRSlotSequence(slot).load(std::memory_order_acquire);
+			VIZRUnlockSlot(slot);
+			if (before == after && snapshot.active && snapshot.id != 0 && snapshot.session == activeSession) { results.push_back(snapshot); }
 		}
 		return results;
 	}
 
 private:
-	std::array<SourceSlot, kMaxSources> slots_{};
-	std::atomic<std::uint32_t> nextSlot_{ 0 };
-	std::atomic<std::uint64_t> nextID_{ 1 };
+	static void initializePage(SharedRegistryPage& page) noexcept
+	{
+		// Keep initializationState at 1 while clearing the remainder: other
+		// mappers use it as the cross-process initialization lock.
+		std::memset(page.slots.data(), 0, sizeof(page.slots));
+		page.header.magic = 0;
+		page.header.version = 0;
+		page.header.slotCount = 0;
+		page.header.nextSlot = 0;
+		page.header.reserved = 0;
+		page.header.slotCount = kMaxSources;
+		page.header.version = kSharedRegistryVersion;
+		page.header.nextID = 1;
+		page.header.activeSession = 1;
+		std::atomic_ref<std::uint32_t>(page.header.magic).store(kSharedRegistryMagic, std::memory_order_release);
+	}
+
+	bool ensureInitialized(SharedRegistryPage& page) noexcept
+	{
+		for (std::uint32_t attempt = 0; attempt < 10'000; ++attempt) {
+			const std::uint32_t magic = std::atomic_ref<std::uint32_t>(page.header.magic).load(std::memory_order_acquire);
+			const std::uint32_t state = std::atomic_ref<std::uint32_t>(page.header.initializationState).load(std::memory_order_acquire);
+			if (magic == kSharedRegistryMagic && page.header.version == kSharedRegistryVersion &&
+				page.header.slotCount == kMaxSources && state == 2) {
+				return true;
+			}
+			if (state != 1) {
+				std::uint32_t expected = state;
+				if (std::atomic_ref<std::uint32_t>(page.header.initializationState).compare_exchange_strong(
+					expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+					initializePage(page);
+					std::atomic_ref<std::uint32_t>(page.header.initializationState).store(2, std::memory_order_release);
+					return true;
+				}
+			}
+			std::this_thread::yield();
+		}
+		return false;
+	}
+
+	void attach() noexcept
+	{
+		char path[64]{};
+		std::snprintf(path, sizeof(path), kSharedRegistryPathFormat, static_cast<unsigned>(getuid()));
+		// A user-private file-backed map works in both Logic's UI and render
+		// contexts; unlike POSIX shm it is also available to sandboxed hosts.
+		fd_ = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+		if (fd_ >= 0 && ftruncate(fd_, static_cast<off_t>(sizeof(SharedRegistryPage))) == 0) {
+			void* mapped = mmap(nullptr, sizeof(SharedRegistryPage), PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+			if (mapped != MAP_FAILED) {
+				mappedPage_ = static_cast<SharedRegistryPage*>(mapped);
+				if (ensureInitialized(*mappedPage_)) {
+					page_ = mappedPage_;
+					return;
+				}
+				munmap(mappedPage_, sizeof(SharedRegistryPage));
+				mappedPage_ = nullptr;
+			}
+		}
+		if (fd_ >= 0) { close(fd_); fd_ = -1; }
+		std::atomic_ref<std::uint32_t>(fallbackPage_.header.initializationState).store(1, std::memory_order_relaxed);
+		initializePage(fallbackPage_);
+		std::atomic_ref<std::uint32_t>(fallbackPage_.header.initializationState).store(2, std::memory_order_release);
+		page_ = &fallbackPage_;
+	}
+
+	int fd_{ -1 };
+	SharedRegistryPage* mappedPage_{ nullptr };
+	SharedRegistryPage fallbackPage_{};
+	SharedRegistryPage* page_{ &fallbackPage_ };
 };
 
 inline Registry gRegistry;
@@ -167,8 +310,11 @@ inline Registry gRegistry;
 class SourceWriter {
 public:
 	explicit SourceWriter(SignalType type, const char* initialLabel)
-		: slotIndex_(gRegistry.acquireSlot()), id_(gRegistry.acquireID(type)), type_(type)
+		: type_(type)
 	{
+		if (type_ == SignalType::Master) { gRegistry.beginMasterSession(); }
+		slotIndex_ = gRegistry.acquireSlot();
+		id_ = gRegistry.acquireID(type_);
 		activeSpanIndices_.fill(-1);
 		pendingSustainRelease_.fill(false);
 		sustainPedals_.fill(false);
@@ -179,22 +325,31 @@ public:
 	~SourceWriter()
 	{
 		auto& slot = gRegistry.slot(slotIndex_);
-		if (slot.writeInProgress.test_and_set(std::memory_order_acquire)) { return; }
-		slot.sequence.fetch_add(1, std::memory_order_release);
+		if (!VIZRTryLockSlot(slot)) { return; }
+		if (slot.id != id_) { VIZRUnlockSlot(slot); return; }
+		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
 		slot.active = 0;
-		slot.sequence.fetch_add(1, std::memory_order_release);
-		slot.writeInProgress.clear(std::memory_order_release);
+		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
+		VIZRUnlockSlot(slot);
 	}
 
 	SourceWriter(const SourceWriter&) = delete;
 	SourceWriter& operator=(const SourceWriter&) = delete;
+	std::uint64_t id() const noexcept { return id_; }
 
 	void setLabel(const char* value) noexcept
 	{
-		label_.fill('\0');
-		if (value != nullptr) { std::strncpy(label_.data(), value, label_.size() - 1); }
-		publish(lastPeak_.load(std::memory_order_relaxed), lastRMS_.load(std::memory_order_relaxed),
-			lastChannels_.load(std::memory_order_relaxed), lastFrames_.load(std::memory_order_relaxed));
+		for (std::size_t index = 0; index < label_.size(); ++index) {
+			const char character = value != nullptr && index + 1 < label_.size() ? value[index] : '\0';
+			label_[index].store(character, std::memory_order_relaxed);
+			if (character == '\0') {
+				for (std::size_t remainder = index + 1; remainder < label_.size(); ++remainder) {
+					label_[remainder].store('\0', std::memory_order_relaxed);
+				}
+				break;
+			}
+		}
+		publishLabelOnly();
 	}
 
 	void publish(float peak, float rms, std::uint32_t channels, std::uint64_t frames) noexcept
@@ -312,8 +467,8 @@ private:
 	void writeSnapshot() noexcept
 	{
 		auto& slot = gRegistry.slot(slotIndex_);
-		if (slot.writeInProgress.test_and_set(std::memory_order_acquire)) { return; }
-		slot.sequence.fetch_add(1, std::memory_order_release);
+		if (!VIZRTryLockSlot(slot)) { return; }
+		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
 		slot.active = 1;
 		slot.id = id_;
 		slot.peak = lastPeak_.load(std::memory_order_relaxed);
@@ -321,7 +476,10 @@ private:
 		slot.channels = lastChannels_.load(std::memory_order_relaxed);
 		slot.type = static_cast<std::uint32_t>(type_);
 		slot.frames = lastFrames_.load(std::memory_order_relaxed);
-		slot.label = label_;
+		slot.session = gRegistry.activeSession();
+		for (std::size_t index = 0; index < slot.label.size(); ++index) {
+			slot.label[index] = label_[index].load(std::memory_order_relaxed);
+		}
 		slot.waveformLeft = waveformLeft_;
 		slot.waveformRight = waveformRight_;
 		slot.midiNotes = midiNotes_;
@@ -336,14 +494,30 @@ private:
 		slot.pitchBend = pitchBend_;
 		slot.aftertouch = aftertouch_;
 		slot.midiEventCount = midiEventCount_;
-		slot.sequence.fetch_add(1, std::memory_order_release);
-		slot.writeInProgress.clear(std::memory_order_release);
+		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
+		VIZRUnlockSlot(slot);
+	}
+
+	void publishLabelOnly() noexcept
+	{
+		auto& slot = gRegistry.slot(slotIndex_);
+		if (!VIZRTryLockSlot(slot)) { return; }
+		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
+		slot.active = 1;
+		slot.id = id_;
+		slot.type = static_cast<std::uint32_t>(type_);
+		slot.session = gRegistry.activeSession();
+		for (std::size_t index = 0; index < slot.label.size(); ++index) {
+			slot.label[index] = label_[index].load(std::memory_order_relaxed);
+		}
+		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
+		VIZRUnlockSlot(slot);
 	}
 
 	std::uint32_t slotIndex_{};
 	std::uint64_t id_{};
 	SignalType type_{};
-	std::array<char, kLabelCapacity> label_{};
+	std::array<std::atomic<char>, kLabelCapacity> label_{};
 	std::array<float, kWaveformSize> waveformLeft_{};
 	std::array<float, kWaveformSize> waveformRight_{};
 	std::array<float, kMIDINoteCount> midiNotes_{};
