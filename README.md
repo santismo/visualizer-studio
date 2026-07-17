@@ -5,11 +5,13 @@ Visualizer Studio is a native Logic Pro Audio Unit v2 prototype for music visual
 ## Current plugin workflow
 
 1. Add **VIZR: Visualizer Studio** to the Stereo Out Audio FX slot.
-2. Open its plug-in window to see the master mix visualizer.
+2. Open its plug-in window. It defaults to **Tracks**, so the Master Mix is hidden until you choose **All sources** or **Master only**.
 3. For independent track visuals, add **VIZR: Visualizer Audio Source** to an audio track's Audio FX chain.
 4. For MIDI activity, add **VIZR: Visualizer MIDI Source** to a MIDI FX slot. It forwards MIDI to the instrument.
 
-The Master visualizer detects all sources in-process. It includes Spectrum, Orbit, and Grid modes, per-source labels, and randomized colour/layout styling.
+The Master visualizer deliberately focuses on two source-native views: **Oscilloscope** for audio and **Piano roll** for MIDI. Source view chooses the correct one automatically. The oscilloscope draws the captured left/right waveform, so it remains still when the source is silent. The piano roll records note-on/note-off spans and sustain-pedal holds, then scrolls with Logic's transport beat/tempo callback. The right edge of its stage is the transport position, with no grid, playhead line, or stage labels. Pressing play or relocating transport clears old MIDI spans before the new timeline runs.
+
+Click a visual stage to select its source. The Track Settings sidebar gives each source its own visibility, visual color, sensitivity, size, rotation, and X/Y position. Stages can be directly dragged and intentionally overlap. They are transparent layers—only the canvas has a black backdrop—so a stage never paints a black card over assets below it. MIDI sources also support their own note shape or emoji; MIDI combined retains every selected source's individual visual treatment.
 
 ## Architecture
 
@@ -18,10 +20,10 @@ The Master visualizer detects all sources in-process. It includes Spectrum, Orbi
 | Component | Logic placement | Purpose |
 | --- | --- | --- |
 | `VIZR: Visualizer Studio` | Stereo Out Audio FX | Transparent master effect and custom Cocoa visualizer UI. |
-| `VIZR: Visualizer Audio Source` | Track Audio FX | Transparent per-track peak/RMS source. |
-| `VIZR: Visualizer MIDI Source` | MIDI FX | MIDI activity source with pass-through output. |
+| `VIZR: Visualizer Audio Source` | Track Audio FX | Transparent per-track waveform, peak/RMS, and stereo source. |
+| `VIZR: Visualizer MIDI Source` | MIDI FX | MIDI note, controller, expression source with pass-through output. |
 
-All components use `LogicSourceRegistry.h`, an in-process lock-free registry. This removes the previous standalone app / shared-memory discovery requirement.
+All components use `LogicSourceRegistry.h`, an in-process capture registry with non-blocking render writes and snapshot reads. This removes the previous standalone app / shared-memory discovery requirement.
 
 ## Build
 

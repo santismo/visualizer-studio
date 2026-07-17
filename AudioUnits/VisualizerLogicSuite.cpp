@@ -34,30 +34,54 @@ struct Level {
 	float peak{};
 	float rms{};
 	UInt32 samples{};
+	std::array<float, visualizer::logic::kWaveformSize> left{};
+	std::array<float, visualizer::logic::kWaveformSize> right{};
 };
 
 Level copyAndMeasure(const AudioBufferList& input, AudioBufferList& output)
 {
 	Level level;
 	const UInt32 bufferCount = std::min(input.mNumberBuffers, output.mNumberBuffers);
+	bool capturedLeft = false;
+	bool capturedRight = false;
 	for (UInt32 bufferIndex = 0; bufferIndex < bufferCount; ++bufferIndex) {
 		const AudioBuffer& inputBuffer = input.mBuffers[bufferIndex];
 		AudioBuffer& outputBuffer = output.mBuffers[bufferIndex];
 		if (inputBuffer.mData != nullptr) {
 			const auto* values = static_cast<const Float32*>(inputBuffer.mData);
 			const UInt32 valueCount = inputBuffer.mDataByteSize / sizeof(Float32);
+			const UInt32 channels = std::max<UInt32>(1, inputBuffer.mNumberChannels);
+			const UInt32 frameCount = valueCount / channels;
 			for (UInt32 sampleIndex = 0; sampleIndex < valueCount; ++sampleIndex) {
 				const float value = values[sampleIndex];
 				level.peak = std::max(level.peak, std::abs(value));
 				level.rms += value * value;
 			}
 			level.samples += valueCount;
+			if (frameCount > 0 && bufferIndex == 0) {
+				for (std::size_t point = 0; point < visualizer::logic::kWaveformSize; ++point) {
+					const UInt32 frame = std::min<UInt32>(frameCount - 1,
+						static_cast<UInt32>(point * static_cast<std::uint64_t>(frameCount) / visualizer::logic::kWaveformSize));
+					level.left[point] = values[frame * channels];
+					if (channels >= 2) { level.right[point] = values[frame * channels + 1]; }
+				}
+				capturedLeft = true;
+				capturedRight = channels >= 2;
+			} else if (frameCount > 0 && bufferIndex == 1 && !capturedRight) {
+				for (std::size_t point = 0; point < visualizer::logic::kWaveformSize; ++point) {
+					const UInt32 frame = std::min<UInt32>(frameCount - 1,
+						static_cast<UInt32>(point * static_cast<std::uint64_t>(frameCount) / visualizer::logic::kWaveformSize));
+					level.right[point] = values[frame * channels];
+				}
+				capturedRight = true;
+			}
 		}
 		if (inputBuffer.mData != outputBuffer.mData && inputBuffer.mData != nullptr && outputBuffer.mData != nullptr) {
 			const UInt32 bytes = std::min(inputBuffer.mDataByteSize, outputBuffer.mDataByteSize);
 			std::memcpy(outputBuffer.mData, inputBuffer.mData, bytes);
 		}
 	}
+	if (capturedLeft && !capturedRight) { level.right = level.left; }
 	level.rms = level.samples == 0 ? 0.0F : std::sqrt(level.rms / static_cast<float>(level.samples));
 	return level;
 }
@@ -95,7 +119,7 @@ public:
 	{
 		const Level level = copyAndMeasure(input, output);
 		const UInt64 totalFrames = framesRendered_.fetch_add(frames, std::memory_order_relaxed) + frames;
-		telemetry_.publish(level.peak, level.rms, input.mNumberBuffers, totalFrames);
+		telemetry_.publishAudio(level.peak, level.rms, input.mNumberBuffers, totalFrames, level.left, level.right);
 		if (level.peak > 0.0F) { actionFlags &= ~kAudioUnitRenderAction_OutputIsSilence; }
 		return noErr;
 	}
@@ -139,13 +163,16 @@ public:
 		const UInt8 messageType = statusByte & 0xF0U;
 		const UInt8 length = (messageType == 0xC0U || messageType == 0xD0U) ? 2 : 3;
 		const UInt64 eventNumber = eventCount_.fetch_add(1, std::memory_order_relaxed) + 1;
-		telemetry_.publish(static_cast<float>(firstDataByte) / 127.0F,
-			static_cast<float>(secondDataByte) / 127.0F, 1, eventNumber);
+		const double tempo = currentTempo_.load(std::memory_order_relaxed);
+		const double sampleRate = sampleRate_.load(std::memory_order_relaxed);
+		const double eventBeat = currentBeat_.load(std::memory_order_relaxed) +
+			static_cast<double>(offset) * tempo / (60.0 * std::max(sampleRate, 1.0));
+		telemetry_.publishMIDI(statusByte, firstDataByte, secondDataByte, eventNumber, eventBeat);
 
 		const UInt32 write = writeIndex_.load(std::memory_order_relaxed);
 		const UInt32 read = readIndex_.load(std::memory_order_acquire);
 		if (write - read >= kQueueCapacity) { return noErr; }
-		events_[write % kQueueCapacity] = { statusByte, firstDataByte, secondDataByte, length, offset };
+		events_[write % kQueueCapacity] = { statusByte, firstDataByte, secondDataByte, length, offset, eventNumber };
 		writeIndex_.store(write + 1, std::memory_order_release);
 		return noErr;
 	}
@@ -198,41 +225,80 @@ public:
 
 	OSStatus Render(AudioUnitRenderActionFlags&, const AudioTimeStamp& timeStamp, UInt32) AUSDK_RTSAFE override
 	{
+		const AudioStreamBasicDescription streamFormat = GetStreamFormat(kAudioUnitScope_Output, 0);
+		const double sampleRate = streamFormat.mSampleRate > 1.0 ? streamFormat.mSampleRate : 44100.0;
+		double beat = currentBeat_.load(std::memory_order_relaxed);
+		double tempo = currentTempo_.load(std::memory_order_relaxed);
+		Boolean playing = false;
+		Boolean transportChanged = false;
+		Boolean cycling = false;
+		double timelineSample = 0.0;
+		double cycleStart = 0.0;
+		double cycleEnd = 0.0;
+		const bool hasBeat = CallHostBeatAndTempo(&beat, &tempo) == noErr;
+		const bool hasTransport = CallHostTransportState(&playing, &transportChanged, &timelineSample,
+			&cycling, &cycleStart, &cycleEnd) == noErr;
+		if (!hasBeat) {
+			const double samplePosition = (timeStamp.mFlags & kAudioTimeStampSampleTimeValid) != 0U ? timeStamp.mSampleTime : timelineSample;
+			beat = samplePosition * tempo / (60.0 * sampleRate);
+		}
+		if (!hasTransport) { playing = (timeStamp.mFlags & kAudioTimeStampSampleTimeValid) != 0U; }
+		currentBeat_.store(beat, std::memory_order_relaxed);
+		currentTempo_.store(tempo > 1.0 ? tempo : 120.0, std::memory_order_relaxed);
+		sampleRate_.store(sampleRate, std::memory_order_relaxed);
+		const bool isPlaying = playing != false;
+		const bool resetForNewTransportPass = isPlaying && (!wasPlaying_ || transportChanged != false);
+		if (resetForNewTransportPass) {
+			telemetry_.resetMIDIForTransport(beat, tempo, isPlaying);
+		} else {
+			telemetry_.publishMIDITransport(beat, tempo, isPlaying);
+		}
+		wasPlaying_ = isPlaying;
+
 		const UInt32 write = writeIndex_.load(std::memory_order_acquire);
 		UInt32 read = readIndex_.load(std::memory_order_relaxed);
 		if (read == write) { return noErr; }
-		if (outputCallback_.midiOutputCallback == nullptr) {
-			readIndex_.store(write, std::memory_order_release);
-			return noErr;
-		}
 		alignas(8) std::array<std::byte, 4096> packetStorage{};
 		auto* packetList = reinterpret_cast<MIDIPacketList*>(packetStorage.data());
 		MIDIPacket* packet = MIDIPacketListInit(packetList);
 		while (read != write) {
 			const Event& event = events_[read % kQueueCapacity];
+			// Hosts may dispatch events before the render pass that announces a
+			// new transport start. Reapply only that current pass after clearing
+			// the old timeline so the first audible notes remain visible.
+			if (resetForNewTransportPass) {
+				const double eventBeat = beat + static_cast<double>(event.offset) * tempo / (60.0 * sampleRate);
+				telemetry_.publishMIDI(event.status, event.data1, event.data2, event.sequence, eventBeat);
+			}
 			const UInt8 bytes[] = { event.status, event.data1, event.data2 };
-			MIDIPacket* added = MIDIPacketListAdd(packetList, packetStorage.size(), packet,
-				static_cast<MIDITimeStamp>(event.offset), event.length, bytes);
-			if (added == nullptr) { break; }
-			packet = added;
+			if (outputCallback_.midiOutputCallback != nullptr) {
+				MIDIPacket* added = MIDIPacketListAdd(packetList, packetStorage.size(), packet,
+					static_cast<MIDITimeStamp>(event.offset), event.length, bytes);
+				if (added == nullptr) { break; }
+				packet = added;
+			}
 			++read;
 		}
-		if (read != readIndex_.load(std::memory_order_relaxed)) {
+		if (read != readIndex_.load(std::memory_order_relaxed) && outputCallback_.midiOutputCallback != nullptr) {
 			const OSStatus status = outputCallback_.midiOutputCallback(outputCallback_.userData, &timeStamp, 0, packetList);
 			if (status != noErr) { return status; }
-			readIndex_.store(read, std::memory_order_release);
 		}
+		readIndex_.store(read, std::memory_order_release);
 		return noErr;
 	}
 
 private:
-	struct Event { UInt8 status; UInt8 data1; UInt8 data2; UInt8 length; UInt32 offset; };
+	struct Event { UInt8 status; UInt8 data1; UInt8 data2; UInt8 length; UInt32 offset; UInt64 sequence; };
 	static constexpr UInt32 kQueueCapacity = 512;
 	std::array<Event, kQueueCapacity> events_{};
 	std::atomic<UInt32> writeIndex_{ 0 };
 	std::atomic<UInt32> readIndex_{ 0 };
 	std::atomic<UInt64> eventCount_{ 0 };
+	std::atomic<double> currentBeat_{ 0.0 };
+	std::atomic<double> currentTempo_{ 120.0 };
+	std::atomic<double> sampleRate_{ 44100.0 };
 	AUMIDIOutputCallbackStruct outputCallback_{};
+	bool wasPlaying_{ false };
 	bool hasContextName_{ false };
 	SourceWriter telemetry_{ SignalType::MIDI, "MIDI Source" };
 };
@@ -252,7 +318,7 @@ public:
 	{
 		const Level level = copyAndMeasure(input, output);
 		const UInt64 totalFrames = framesRendered_.fetch_add(frames, std::memory_order_relaxed) + frames;
-		telemetry_.publish(level.peak, level.rms, input.mNumberBuffers, totalFrames);
+		telemetry_.publishAudio(level.peak, level.rms, input.mNumberBuffers, totalFrames, level.left, level.right);
 		if (level.peak > 0.0F) { actionFlags &= ~kAudioUnitRenderAction_OutputIsSilence; }
 		return noErr;
 	}
