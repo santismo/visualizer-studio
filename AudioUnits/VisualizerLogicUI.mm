@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <mach/mach_time.h>
 #include <vector>
 
 namespace {
@@ -33,6 +34,9 @@ enum VIZRLayout : NSInteger { VIZRLayoutGrid = 0, VIZRLayoutFocus, VIZRLayoutSpl
 enum VIZRCanvas : NSInteger { VIZRCanvasWide = 0, VIZRCanvasSquare, VIZRCanvasPortrait, VIZRCanvasPhone, VIZRCanvasCircle };
 enum VIZRSourceFilter : NSInteger { VIZRFilterTracks = 0, VIZRFilterAll, VIZRFilterMaster, VIZRFilterAudio, VIZRFilterMIDI, VIZRFilterMIDICombined };
 enum VIZRMIDINoteShape : NSInteger { VIZRNoteBar = 0, VIZRNoteCapsule, VIZRNoteDiamond, VIZRNoteOrb, VIZRNoteArrow, VIZRNoteRandomShape, VIZRNoteTrackEmoji, VIZRNoteRandomEmoji };
+enum VIZRScopeColorMode : NSInteger { VIZRScopeColorTrack = 0, VIZRScopeColorSpectrum, VIZRScopeColorCustom, VIZRScopeColorRandom };
+enum VIZRMIDINoteColorMode : NSInteger { VIZRMIDIColorTrack = 0, VIZRMIDIColorSpectrum, VIZRMIDIColorGradient, VIZRMIDIColorCustom, VIZRMIDIColorRandom };
+enum VIZRScopeViewMode : NSInteger { VIZRScopeOverlay = 0, VIZRScopeMono, VIZRScopeSplit, VIZRScopeXY };
 constexpr std::uint64_t kVIZRCombinedMIDIID = 0x2FFFFFFFFFFFFFFFULL;
 bool VIZRIsMIDI(const SourceSnapshot& source) { return source.type == static_cast<std::uint32_t>(visualizer::logic::SignalType::MIDI); }
 bool VIZRIsMaster(const SourceSnapshot& source) { return source.type == static_cast<std::uint32_t>(visualizer::logic::SignalType::Master); }
@@ -47,6 +51,30 @@ NSColor* VIZRColor(NSUInteger index, CGFloat hueOffset, NSInteger palette, CGFlo
 	const NSInteger selected = std::clamp<NSInteger>(palette, 0, 2);
 	const CGFloat hue = std::fmod(hueOffset + paletteStart[selected] + static_cast<CGFloat>(index) * paletteStep[selected], 1.0);
 	return [NSColor colorWithHue:hue saturation:saturation[selected] brightness:brightness[selected] alpha:alpha];
+}
+
+NSColor* VIZRShiftedColor(NSColor* base, CGFloat hueShift, CGFloat alpha)
+{
+	NSColor* rgb = [base colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace] ?: base;
+	CGFloat hue = 0.55, saturation = 0.82, brightness = 0.96, ignoredAlpha = 1.0;
+	[rgb getHue:&hue saturation:&saturation brightness:&brightness alpha:&ignoredAlpha];
+	return [NSColor colorWithHue:std::fmod(hue + hueShift + 1.0, 1.0)
+					 saturation:std::clamp(saturation + 0.04, 0.0, 1.0)
+					 brightness:brightness alpha:alpha];
+}
+
+NSColor* VIZRRandomColor(std::uint64_t seed, CGFloat alpha)
+{
+	seed ^= seed >> 33U;
+	seed *= 0xff51afd7ed558ccdULL;
+	seed ^= seed >> 33U;
+	const CGFloat hue = static_cast<CGFloat>(seed % 997U) / 997.0;
+	return [NSColor colorWithHue:hue saturation:0.78 brightness:0.98 alpha:alpha];
+}
+
+NSFont* VIZRFont(CGFloat size, NSFontWeight weight)
+{
+	return [NSFont systemFontOfSize:size weight:std::min(weight, NSFontWeightMedium)];
 }
 
 NSColor* VIZRHeat(float value, NSColor* accent)
@@ -214,22 +242,22 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 
 } // namespace
 
-@interface VIZRSpectrogramBuffer : NSObject {
+@interface VIZRVisualizerSpectrogramBuffer : NSObject {
 @public
 	std::array<Spectrum, kSpectrogramRows> rows;
 	std::uint64_t lastFrames;
 }
 @end
-@implementation VIZRSpectrogramBuffer @end
+@implementation VIZRVisualizerSpectrogramBuffer @end
 
 // Source IDs encode the source type in their high bits, so they do not fit in
 // NSControl's NSInteger tag. Keep the full identifier directly on controls.
-@interface VIZRSourceListButton : NSButton
+@interface VIZRVisualizerSourceListButton : NSButton
 @property(nonatomic) std::uint64_t visualizerSourceID;
 @end
-@implementation VIZRSourceListButton @end
+@implementation VIZRVisualizerSourceListButton @end
 
-@interface VIZRSourceSettings : NSObject
+@interface VIZRVisualizerSourceSettings : NSObject
 @property(nonatomic) CGFloat widthScale;
 @property(nonatomic) CGFloat heightScale;
 @property(nonatomic) CGFloat offsetX;
@@ -240,12 +268,28 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 @property(nonatomic) NSInteger midiHistoryCount;
 @property(nonatomic) CGFloat scopeZoom;
 @property(nonatomic) CGFloat scopeLineWidth;
+@property(nonatomic) NSInteger scopeTrailCount;
+@property(nonatomic) CGFloat scopeTrailSpacing;
+@property(nonatomic) CGFloat scopeTrailFade;
+@property(nonatomic) CGFloat scopeTrailSpread;
+@property(nonatomic) NSInteger scopeColorMode;
+@property(nonatomic) NSInteger midiColorMode;
+@property(nonatomic) CGFloat midiHueSpread;
+@property(nonatomic) CGFloat midiVelocityColor;
+@property(nonatomic) NSInteger scopeViewMode;
 @property(nonatomic) NSInteger noteShape;
 @property(nonatomic) NSInteger emojiIndex;
 @property(nonatomic) BOOL visible;
 @property(nonatomic, copy) NSColor* color;
+@property(nonatomic, copy) NSColor* secondaryColor;
+@property(nonatomic) BOOL hasMIDIClockAnchor;
+@property(nonatomic) double rawMIDITransportBeat;
+@property(nonatomic) double displayedMIDITransportBeat;
+@property(nonatomic) NSTimeInterval midiClockAnchorTime;
+@property(nonatomic) NSTimeInterval midiFallbackUntil;
+@property(nonatomic) std::uint64_t observedMIDIEventCount;
 @end
-@implementation VIZRSourceSettings
+@implementation VIZRVisualizerSourceSettings
 - (instancetype)init
 {
 	self = [super init];
@@ -257,9 +301,24 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		_midiHistoryCount = 0;
 		_scopeZoom = 1.0;
 		_scopeLineWidth = 1.45;
+		_scopeTrailCount = 0;
+		_scopeTrailSpacing = 5.0;
+		_scopeTrailFade = 0.28;
+		_scopeTrailSpread = 0.65;
+		_scopeColorMode = VIZRScopeColorTrack;
+		_midiColorMode = VIZRMIDIColorTrack;
+		_midiHueSpread = 0.42;
+		_midiVelocityColor = 0.55;
+		_scopeViewMode = VIZRScopeOverlay;
 		_noteShape = VIZRNoteBar;
 		_emojiIndex = -1;
 		_visible = YES;
+		_hasMIDIClockAnchor = NO;
+		_rawMIDITransportBeat = 0.0;
+		_displayedMIDITransportBeat = 0.0;
+		_midiClockAnchorTime = 0.0;
+		_midiFallbackUntil = 0.0;
+		_observedMIDIEventCount = 0;
 	}
 	return self;
 }
@@ -277,6 +336,11 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 @property(nonatomic, strong) NSPopUpButton* paletteMenu;
 @property(nonatomic, strong) NSPopUpButton* emojiMenu;
 @property(nonatomic, strong) NSPopUpButton* midiHistoryMenu;
+@property(nonatomic, strong) NSPopUpButton* scopeTrailMenu;
+@property(nonatomic, strong) NSPopUpButton* scopeColorMenu;
+@property(nonatomic, strong) NSPopUpButton* midiColorMenu;
+@property(nonatomic, strong) NSPopUpButton* scopeViewMenu;
+@property(nonatomic, strong) NSPopUpButton* scopeZoomMenu;
 @property(nonatomic, strong) NSPopUpButton* trackMenu;
 @property(nonatomic, strong) NSButton* randomButton;
 @property(nonatomic, strong) NSSlider* gainSlider;
@@ -290,7 +354,13 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 @property(nonatomic, strong) NSSlider* pianoRollBeatsSlider;
 @property(nonatomic, strong) NSSlider* scopeZoomSlider;
 @property(nonatomic, strong) NSSlider* scopeLineWidthSlider;
+@property(nonatomic, strong) NSSlider* trailSpacingSlider;
+@property(nonatomic, strong) NSSlider* trailFadeSlider;
+@property(nonatomic, strong) NSSlider* trailSpreadSlider;
+@property(nonatomic, strong) NSSlider* midiHueSpreadSlider;
+@property(nonatomic, strong) NSSlider* midiVelocityColorSlider;
 @property(nonatomic, strong) NSColorWell* colorWell;
+@property(nonatomic, strong) NSColorWell* secondaryColorWell;
 @property(nonatomic, strong) NSButton* visibilityButton;
 @property(nonatomic, strong) NSButton* resetTransformButton;
 @property(nonatomic, strong) NSButton* transformSnapButton;
@@ -308,11 +378,18 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 @property(nonatomic, strong) NSTextField* pianoRollBeatsLabel;
 @property(nonatomic, strong) NSTextField* scopeZoomLabel;
 @property(nonatomic, strong) NSTextField* scopeLineWidthLabel;
+@property(nonatomic, strong) NSTextField* trailSpacingLabel;
+@property(nonatomic, strong) NSTextField* trailFadeLabel;
+@property(nonatomic, strong) NSTextField* trailSpreadLabel;
+@property(nonatomic, strong) NSTextField* secondaryColorLabel;
+@property(nonatomic, strong) NSTextField* midiHueSpreadLabel;
+@property(nonatomic, strong) NSTextField* midiVelocityColorLabel;
 @property(nonatomic, strong) NSTextField* emojiLabel;
 @property(nonatomic, strong) NSTextField* midiHistoryLabel;
+@property(nonatomic, strong) NSTextField* scopeViewLabel;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber*, NSNumber*>* sourceStyles;
-@property(nonatomic, strong) NSMutableDictionary<NSNumber*, VIZRSpectrogramBuffer*>* spectrograms;
-@property(nonatomic, strong) NSMutableDictionary<NSNumber*, VIZRSourceSettings*>* sourceSettings;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber*, VIZRVisualizerSpectrogramBuffer*>* spectrograms;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber*, VIZRVisualizerSourceSettings*>* sourceSettings;
 @property(nonatomic, strong) NSMutableArray<NSNumber*>* trackMenuIDs;
 @property(nonatomic) std::uint64_t selectedSourceID;
 // This records a deliberate clear separately from the startup value of zero.
@@ -332,6 +409,8 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	NSPopUpButton* menu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
 	[menu addItemsWithTitles:items];
 	[menu selectItemAtIndex:selected];
+	menu.font = VIZRFont(10.0, NSFontWeightMedium);
+	menu.controlSize = NSControlSizeSmall;
 	menu.target = self;
 	menu.action = @selector(changeControl:);
 	[self addSubview:menu];
@@ -341,7 +420,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (NSTextField*)inspectorLabel:(NSString*)title
 {
 	NSTextField* label = [NSTextField labelWithString:title];
-	label.font = [NSFont monospacedSystemFontOfSize:9 weight:NSFontWeightBold];
+	label.font = VIZRFont(9.0, NSFontWeightBold);
 	label.textColor = [NSColor colorWithWhite:0.58 alpha:1.0];
 	[_inspectorPanel addSubview:label];
 	return label;
@@ -351,13 +430,19 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 {
 	self = [super initWithFrame:frame];
 	if (self == nil) { return nil; }
+	// Logic owns the plug-in window and changes this view's frame while the user
+	// drags its resize handle. Opt into both dimensions so the native controls,
+	// preview canvas, and inspector are laid out again for every host size.
+	self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+	self.postsFrameChangedNotifications = YES;
 	_audioUnit = audioUnit;
 	_sourceStyles = [NSMutableDictionary dictionary];
 	_spectrograms = [NSMutableDictionary dictionary];
 	_sourceSettings = [NSMutableDictionary dictionary];
 	_trackMenuIDs = [NSMutableArray array];
 	self.wantsLayer = YES;
-	self.layer.backgroundColor = NSColor.blackColor.CGColor;
+	self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+	self.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.12 alpha:1.0].CGColor;
 	// This is a live scope, not a static layer: updates arrive from the display
 	// timer and from inspector controls, so the layer must honour setNeedsDisplay.
 	self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
@@ -370,6 +455,18 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_emojiMenu.action = @selector(changeNoteStyle:);
 	_midiHistoryMenu = [self menuWithItems:@[ @"2 bars", @"1 bar", @"4 bars", @"8 bars", @"Latest note / chord", @"Last 4 notes", @"Last 8 notes", @"Last 16 notes", @"Last 32 notes", @"Last 64 notes", @"Last 96 notes" ] selected:0];
 	_midiHistoryMenu.action = @selector(changeMIDIHistory:);
+	_scopeTrailMenu = [self menuWithItems:@[ @"Trails: off", @"Trails: 2", @"Trails: 4", @"Trails: 8", @"Trails: 12", @"Trails: 18", @"Trails: 24" ] selected:0];
+	_scopeTrailMenu.action = @selector(changeScopeTrails:);
+	_scopeColorMenu = [self menuWithItems:@[ @"Color: track", @"Color: spectrum", @"Color: custom", @"Color: random" ] selected:0];
+	_scopeColorMenu.action = @selector(changeScopeColor:);
+	_midiColorMenu = [self menuWithItems:@[ @"Notes: track color", @"Notes: pitch spectrum", @"Notes: low/high gradient", @"Notes: custom pair", @"Notes: stable random" ] selected:0];
+	_midiColorMenu.action = @selector(changeMIDIColor:);
+	_scopeViewMenu = [self menuWithItems:@[ @"Overlay L / R", @"Mono sum", @"Split stereo", @"XY phase" ] selected:VIZRScopeOverlay];
+	_scopeViewMenu.action = @selector(changeScopeView:);
+	[_scopeViewMenu removeFromSuperview];
+	_scopeZoomMenu = [self menuWithItems:@[ @"0.5x overview", @"1x accurate", @"2x detail", @"4x detail", @"8x detail" ] selected:1];
+	_scopeZoomMenu.action = @selector(changeScopeZoom:);
+	[_scopeZoomMenu removeFromSuperview];
 	_trackMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
 	_trackMenu.target = self;
 	_trackMenu.action = @selector(selectTrack:);
@@ -377,29 +474,38 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	[self addSubview:_trackMenu];
 	_gainSlider = [NSSlider sliderWithValue:1.0 minValue:0.4 maxValue:2.0 target:self action:@selector(changeControl:)];
 	_gainSlider.continuous = YES;
+	_gainSlider.controlSize = NSControlSizeSmall;
 	[self addSubview:_gainSlider];
 	_hueSlider = [NSSlider sliderWithValue:0.0 minValue:0.0 maxValue:1.0 target:self action:@selector(changeControl:)];
 	_hueSlider.continuous = YES;
+	_hueSlider.controlSize = NSControlSizeSmall;
 	[self addSubview:_hueSlider];
 	_sensitivitySlider = [NSSlider sliderWithValue:1.0 minValue:0.5 maxValue:3.0 target:self action:@selector(changeControl:)];
 	_sensitivitySlider.continuous = YES;
+	_sensitivitySlider.controlSize = NSControlSizeSmall;
 	_sensitivitySlider.action = @selector(changeSensitivity:);
 	[self addSubview:_sensitivitySlider];
 	_scaleSlider = [NSSlider sliderWithValue:1.0 minValue:0.10 maxValue:12.0 target:self action:@selector(changeScale:)];
 	_scaleSlider.continuous = YES;
+	_scaleSlider.controlSize = NSControlSizeSmall;
 	[self addSubview:_scaleSlider];
 	_rotationSlider = [NSSlider sliderWithValue:0.0 minValue:-180.0 maxValue:180.0 target:self action:@selector(changeRotation:)];
 	_rotationSlider.continuous = YES;
+	_rotationSlider.controlSize = NSControlSizeSmall;
 	[self addSubview:_rotationSlider];
 	_positionXSlider = [NSSlider sliderWithValue:0.0 minValue:-600.0 maxValue:600.0 target:self action:@selector(changePosition:)];
 	_positionXSlider.continuous = YES;
+	_positionXSlider.controlSize = NSControlSizeSmall;
 	[self addSubview:_positionXSlider];
 	_positionYSlider = [NSSlider sliderWithValue:0.0 minValue:-600.0 maxValue:600.0 target:self action:@selector(changePosition:)];
 	_positionYSlider.continuous = YES;
+	_positionYSlider.controlSize = NSControlSizeSmall;
 	[self addSubview:_positionYSlider];
 	_randomButton = [[NSButton alloc] initWithFrame:NSZeroRect];
 	_randomButton.title = @"Smart arrange";
-	_randomButton.bezelStyle = NSBezelStyleTexturedRounded;
+	_randomButton.bezelStyle = NSBezelStyleTexturedSquare;
+	_randomButton.font = VIZRFont(10.0, NSFontWeightSemibold);
+	_randomButton.contentTintColor = [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0];
 	_randomButton.target = self;
 	_randomButton.action = @selector(randomize:);
 	[self addSubview:_randomButton];
@@ -407,27 +513,41 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_inspectorPanel.title = @"TRACK SETTINGS";
 	_inspectorPanel.titlePosition = NSAtTop;
 	_inspectorPanel.boxType = NSBoxCustom;
-	_inspectorPanel.borderColor = [NSColor colorWithCalibratedWhite:0.20 alpha:0.75];
-	_inspectorPanel.fillColor = [NSColor colorWithCalibratedWhite:0.026 alpha:0.96];
-	_inspectorPanel.cornerRadius = 12.0;
+	_inspectorPanel.borderColor = [NSColor colorWithCalibratedWhite:0.34 alpha:0.85];
+	_inspectorPanel.fillColor = [NSColor colorWithCalibratedWhite:0.16 alpha:0.98];
+	_inspectorPanel.cornerRadius = 4.0;
 	[self addSubview:_inspectorPanel];
 	_selectedSourceLabel = [NSTextField labelWithString:@"Select a preview"];
-	_selectedSourceLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+	_selectedSourceLabel.font = VIZRFont(12.0, NSFontWeightSemibold);
 	_selectedSourceLabel.textColor = NSColor.whiteColor;
 	[_inspectorPanel addSubview:_selectedSourceLabel];
 	_visibilityButton = [NSButton checkboxWithTitle:@"Visible" target:self action:@selector(changeVisibility:)];
-	_visibilityButton.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+	_visibilityButton.font = VIZRFont(11.0, NSFontWeightMedium);
+	_visibilityButton.contentTintColor = [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0];
 	[_inspectorPanel addSubview:_visibilityButton];
 	_colorLabel = [self inspectorLabel:@"COLOR"];
 	_colorWell = [[NSColorWell alloc] initWithFrame:NSZeroRect];
 	_colorWell.target = self;
 	_colorWell.action = @selector(changeColor:);
 	[_inspectorPanel addSubview:_colorWell];
+	_secondaryColorWell = [[NSColorWell alloc] initWithFrame:NSZeroRect];
+	_secondaryColorWell.target = self;
+	_secondaryColorWell.action = @selector(changeSecondaryColor:);
+	[_inspectorPanel addSubview:_secondaryColorWell];
 	_sensitivityLabel = [self inspectorLabel:@"SENSITIVITY"];
 	_sizeLabel = [self inspectorLabel:@"SIZE"];
 	_rotationLabel = [self inspectorLabel:@"ROTATION"];
 	_positionLabel = [self inspectorLabel:@"POSITION X / Y"];
 	_midiHistoryLabel = [self inspectorLabel:@"MIDI HISTORY"];
+	_scopeViewLabel = [self inspectorLabel:@"OSCILLOSCOPE VIEW"];
+	_scopeZoomLabel = [self inspectorLabel:@"WAVEFORM ZOOM"];
+	_secondaryColorLabel = [self inspectorLabel:@"SECONDARY COLOR"];
+	_trailSpacingLabel = [self inspectorLabel:@"TRAIL TIME SPACING"];
+	_trailFadeLabel = [self inspectorLabel:@"TRAIL OPACITY"];
+	_trailSpreadLabel = [self inspectorLabel:@"TRAIL POSITION SPREAD"];
+	_scopeLineWidthLabel = [self inspectorLabel:@"LINE WIDTH"];
+	_midiHueSpreadLabel = [self inspectorLabel:@"MIDI COLOR RANGE"];
+	_midiVelocityColorLabel = [self inspectorLabel:@"VELOCITY COLOR RESPONSE"];
 	_emojiLabel = [self inspectorLabel:@""];
 	[_inspectorPanel addSubview:_sensitivitySlider];
 	[_inspectorPanel addSubview:_scaleSlider];
@@ -435,14 +555,32 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	[_inspectorPanel addSubview:_positionXSlider];
 	[_inspectorPanel addSubview:_positionYSlider];
 	[_inspectorPanel addSubview:_midiHistoryMenu];
+	[_inspectorPanel addSubview:_scopeViewMenu];
+	[_inspectorPanel addSubview:_scopeZoomMenu];
+	[_inspectorPanel addSubview:_scopeTrailMenu];
+	[_inspectorPanel addSubview:_scopeColorMenu];
+	[_inspectorPanel addSubview:_midiColorMenu];
+	_trailSpacingSlider = [NSSlider sliderWithValue:5.0 minValue:1.0 maxValue:22.0 target:self action:@selector(changeTrailDetail:)];
+	_trailFadeSlider = [NSSlider sliderWithValue:0.28 minValue:0.04 maxValue:0.85 target:self action:@selector(changeTrailDetail:)];
+	_trailSpreadSlider = [NSSlider sliderWithValue:0.65 minValue:0.0 maxValue:4.0 target:self action:@selector(changeTrailDetail:)];
+	_scopeLineWidthSlider = [NSSlider sliderWithValue:1.45 minValue:0.4 maxValue:5.0 target:self action:@selector(changeTrailDetail:)];
+	_midiHueSpreadSlider = [NSSlider sliderWithValue:0.42 minValue:0.0 maxValue:1.0 target:self action:@selector(changeMIDIColorDetail:)];
+	_midiVelocityColorSlider = [NSSlider sliderWithValue:0.55 minValue:0.0 maxValue:1.0 target:self action:@selector(changeMIDIColorDetail:)];
+	for (NSSlider* slider in @[ _trailSpacingSlider, _trailFadeSlider, _trailSpreadSlider, _scopeLineWidthSlider, _midiHueSpreadSlider, _midiVelocityColorSlider ]) {
+		slider.continuous = YES;
+		slider.controlSize = NSControlSizeSmall;
+		[_inspectorPanel addSubview:slider];
+	}
 	_resetTransformButton = [[NSButton alloc] initWithFrame:NSZeroRect];
 	_resetTransformButton.title = @"Reset transform";
-	_resetTransformButton.bezelStyle = NSBezelStyleTexturedRounded;
+	_resetTransformButton.bezelStyle = NSBezelStyleTexturedSquare;
+	_resetTransformButton.font = VIZRFont(10.0, NSFontWeightMedium);
 	_resetTransformButton.target = self;
 	_resetTransformButton.action = @selector(resetTransform:);
 	[_inspectorPanel addSubview:_resetTransformButton];
 	_transformSnapButton = [NSButton checkboxWithTitle:@"Snap: 24 px / 15°" target:self action:@selector(changeTransformSnap:)];
-	_transformSnapButton.font = [NSFont systemFontOfSize:10 weight:NSFontWeightMedium];
+	_transformSnapButton.font = VIZRFont(10.0, NSFontWeightMedium);
+	_transformSnapButton.contentTintColor = [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0];
 	[_inspectorPanel addSubview:_transformSnapButton];
 	_sourceListContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 230, 1)];
 	_sourceListScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
@@ -461,6 +599,27 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_emojiLabel.hidden = YES;
 	_midiHistoryMenu.hidden = YES;
 	_midiHistoryLabel.hidden = YES;
+	_scopeTrailMenu.hidden = YES;
+	_scopeColorMenu.hidden = YES;
+	_midiColorMenu.hidden = YES;
+	_scopeViewLabel.hidden = YES;
+	_scopeViewMenu.hidden = YES;
+	_scopeZoomLabel.hidden = YES;
+	_scopeZoomMenu.hidden = YES;
+	_secondaryColorWell.hidden = YES;
+	_secondaryColorLabel.hidden = YES;
+	_trailSpacingSlider.hidden = YES;
+	_trailSpacingLabel.hidden = YES;
+	_trailFadeSlider.hidden = YES;
+	_trailFadeLabel.hidden = YES;
+	_trailSpreadSlider.hidden = YES;
+	_trailSpreadLabel.hidden = YES;
+	_scopeLineWidthSlider.hidden = YES;
+	_scopeLineWidthLabel.hidden = YES;
+	_midiHueSpreadSlider.hidden = YES;
+	_midiHueSpreadLabel.hidden = YES;
+	_midiVelocityColorSlider.hidden = YES;
+	_midiVelocityColorLabel.hidden = YES;
 	__weak VIZRVisualizerView* weakSelf = self;
 	_refreshTimer = [NSTimer timerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer* _) { [weakSelf refreshSourcesAndDisplay]; }];
 	[[NSRunLoop mainRunLoop] addTimer:_refreshTimer forMode:NSRunLoopCommonModes];
@@ -479,6 +638,10 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_viewMenu.frame = NSMakeRect(std::max(443.0, width - 757.0), top, 138.0, 26.0);
 	_canvasMenu.frame = NSMakeRect(std::max(587.0, width - 613.0), top, 122.0, 26.0);
 	_paletteMenu.frame = NSMakeRect(std::max(692.0, width - 488.0), top, 78.0, 26.0);
+	const CGFloat visualControlX = std::max(794.0, width - 406.0);
+	_scopeTrailMenu.frame = NSMakeRect(visualControlX, top, 122.0, 26.0);
+	_scopeColorMenu.frame = NSMakeRect(visualControlX + 128.0, top, 122.0, 26.0);
+	_midiColorMenu.frame = NSMakeRect(visualControlX, top, 250.0, 26.0);
 	_randomButton.frame = NSMakeRect(width - 132.0, top, 112.0, 27.0);
 	_gainSlider.frame = NSMakeRect(76.0, 14.0, 150.0, 20.0);
 	_hueSlider.frame = NSMakeRect(286.0, 14.0, 150.0, 20.0);
@@ -504,8 +667,36 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_positionYSlider.frame = NSMakeRect(inset, panelHeight - 344.0, panelInnerWidth, 18.0);
 	_midiHistoryLabel.frame = NSMakeRect(inset, panelHeight - 370.0, panelInnerWidth, 14.0);
 	_midiHistoryMenu.frame = NSMakeRect(inset, panelHeight - 396.0, panelInnerWidth, 25.0);
-	_resetTransformButton.frame = NSMakeRect(inset, panelHeight - 430.0, panelInnerWidth, 26.0);
-	_sourceListScroll.frame = NSMakeRect(inset, 14.0, panelInnerWidth, std::max(92.0, panelHeight - 456.0));
+	_scopeTrailMenu.frame = NSMakeRect(inset, panelHeight - 396.0, 114.0, 25.0);
+	_scopeColorMenu.frame = NSMakeRect(inset + 120.0, panelHeight - 396.0, panelInnerWidth - 120.0, 25.0);
+	_midiColorMenu.frame = NSMakeRect(inset, panelHeight - 430.0, panelInnerWidth, 25.0);
+	_scopeViewLabel.frame = NSMakeRect(inset, panelHeight - 426.0, panelInnerWidth, 14.0);
+	_scopeViewMenu.frame = NSMakeRect(inset, panelHeight - 430.0, 114.0, 25.0);
+	_scopeZoomLabel.frame = NSMakeRect(inset, panelHeight - 426.0, panelInnerWidth, 14.0);
+	_scopeZoomMenu.frame = NSMakeRect(inset + 120.0, panelHeight - 430.0, panelInnerWidth - 120.0, 25.0);
+	_secondaryColorLabel.frame = NSMakeRect(inset, panelHeight - 462.0, 140.0, 14.0);
+	_secondaryColorWell.frame = NSMakeRect(panelWidth - inset - 48.0, panelHeight - 470.0, 48.0, 24.0);
+	_trailSpacingLabel.frame = NSMakeRect(inset, panelHeight - 498.0, panelInnerWidth, 14.0);
+	_trailSpacingSlider.frame = NSMakeRect(inset, panelHeight - 520.0, panelInnerWidth, 18.0);
+	_trailFadeLabel.frame = NSMakeRect(inset, panelHeight - 544.0, panelInnerWidth, 14.0);
+	_trailFadeSlider.frame = NSMakeRect(inset, panelHeight - 566.0, panelInnerWidth, 18.0);
+	_trailSpreadLabel.frame = NSMakeRect(inset, panelHeight - 590.0, panelInnerWidth, 14.0);
+	_trailSpreadSlider.frame = NSMakeRect(inset, panelHeight - 612.0, panelInnerWidth, 18.0);
+	_scopeLineWidthLabel.frame = NSMakeRect(inset, panelHeight - 636.0, panelInnerWidth, 14.0);
+	_scopeLineWidthSlider.frame = NSMakeRect(inset, panelHeight - 658.0, panelInnerWidth, 18.0);
+	_midiHueSpreadLabel.frame = _trailSpacingLabel.frame;
+	_midiHueSpreadSlider.frame = _trailSpacingSlider.frame;
+	_midiVelocityColorLabel.frame = _trailFadeLabel.frame;
+	_midiVelocityColorSlider.frame = _trailFadeSlider.frame;
+	_resetTransformButton.frame = NSMakeRect(inset, 112.0, panelInnerWidth, 26.0);
+	_sourceListScroll.frame = NSMakeRect(inset, 14.0, panelInnerWidth, 88.0);
+}
+
+- (void)setFrameSize:(NSSize)newSize
+{
+	[super setFrameSize:newSize];
+	[self setNeedsLayout:YES];
+	[self setNeedsDisplay:YES];
 }
 
 - (void)changeControl:(id)sender
@@ -537,17 +728,17 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	[self setNeedsDisplay:YES];
 }
 
-- (VIZRSourceSettings*)settingsForSourceID:(std::uint64_t)sourceID
+- (VIZRVisualizerSourceSettings*)settingsForSourceID:(std::uint64_t)sourceID
 {
 	NSNumber* key = @(sourceID);
-	VIZRSourceSettings* settings = self.sourceSettings[key];
-	if (settings == nil) { settings = [[VIZRSourceSettings alloc] init]; self.sourceSettings[key] = settings; }
+	VIZRVisualizerSourceSettings* settings = self.sourceSettings[key];
+	if (settings == nil) { settings = [[VIZRVisualizerSourceSettings alloc] init]; self.sourceSettings[key] = settings; }
 	return settings;
 }
 
 - (NSColor*)accentForSourceID:(std::uint64_t)sourceID fallbackIndex:(NSUInteger)index
 {
-	VIZRSourceSettings* settings = [self settingsForSourceID:sourceID];
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:sourceID];
 	return settings.color ?: VIZRColor(index, self.hueSlider.doubleValue, self.paletteMenu.indexOfSelectedItem);
 }
 
@@ -557,15 +748,49 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	return NSMakeRect(24.0, 55.0, width, std::max(90.0, NSHeight(self.bounds) - 131.0));
 }
 
+- (void)updateSourceListSelection
+{
+	for (NSView* view in self.sourceListContent.subviews) {
+		if (![view isKindOfClass:[VIZRVisualizerSourceListButton class]]) { continue; }
+		VIZRVisualizerSourceListButton* button = (VIZRVisualizerSourceListButton*)view;
+		if (button.title.length == 0) { continue; }
+		button.contentTintColor = button.visualizerSourceID == self.selectedSourceID
+			? [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0]
+			: nil;
+	}
+}
+
 - (void)syncSelectedSourceControls
 {
+	[self updateSourceListSelection];
 	if (self.selectedSourceID == 0) {
 		self.selectedSourceLabel.stringValue = @"No preview selected";
 		self.midiHistoryLabel.hidden = YES;
 		self.midiHistoryMenu.hidden = YES;
+		self.scopeTrailMenu.hidden = YES;
+		self.scopeColorMenu.hidden = YES;
+		self.midiColorMenu.hidden = YES;
+		self.scopeViewLabel.hidden = YES;
+		self.scopeViewMenu.hidden = YES;
+		self.scopeZoomLabel.hidden = YES;
+		self.scopeZoomMenu.hidden = YES;
+		self.secondaryColorWell.hidden = YES;
+		self.secondaryColorLabel.hidden = YES;
+		self.trailSpacingSlider.hidden = YES;
+		self.trailSpacingLabel.hidden = YES;
+		self.trailFadeSlider.hidden = YES;
+		self.trailFadeLabel.hidden = YES;
+		self.trailSpreadSlider.hidden = YES;
+		self.trailSpreadLabel.hidden = YES;
+		self.scopeLineWidthSlider.hidden = YES;
+		self.scopeLineWidthLabel.hidden = YES;
+		self.midiHueSpreadSlider.hidden = YES;
+		self.midiHueSpreadLabel.hidden = YES;
+		self.midiVelocityColorSlider.hidden = YES;
+		self.midiVelocityColorLabel.hidden = YES;
 		return;
 	}
-	VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
 	for (NSUInteger index = 0; index < self.trackMenuIDs.count; ++index) {
 		if (self.trackMenuIDs[index].unsignedLongLongValue == self.selectedSourceID) { [self.trackMenu selectItemAtIndex:index]; break; }
 	}
@@ -576,6 +801,13 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	self.positionYSlider.doubleValue = settings.offsetY;
 	self.visibilityButton.state = settings.visible ? NSControlStateValueOn : NSControlStateValueOff;
 	self.colorWell.color = settings.color ?: VIZRColor(static_cast<NSUInteger>(self.selectedSourceID), self.hueSlider.doubleValue, self.paletteMenu.indexOfSelectedItem);
+	self.secondaryColorWell.color = settings.secondaryColor ?: VIZRShiftedColor(self.colorWell.color, 0.34, 1.0);
+	self.trailSpacingSlider.doubleValue = settings.scopeTrailSpacing;
+	self.trailFadeSlider.doubleValue = settings.scopeTrailFade;
+	self.trailSpreadSlider.doubleValue = settings.scopeTrailSpread;
+	self.scopeLineWidthSlider.doubleValue = settings.scopeLineWidth;
+	self.midiHueSpreadSlider.doubleValue = settings.midiHueSpread;
+	self.midiVelocityColorSlider.doubleValue = settings.midiVelocityColor;
 	NSInteger historyIndex = settings.midiHistoryCount == 0 ? 0 :
 		(settings.midiHistoryCount == 1 ? 4 : settings.midiHistoryCount == 4 ? 5 : settings.midiHistoryCount == 8 ? 6 :
 		settings.midiHistoryCount == 16 ? 7 : settings.midiHistoryCount == 32 ? 8 : settings.midiHistoryCount == 64 ? 9 : 10);
@@ -588,14 +820,53 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	for (const auto& source : _cachedSources) {
 		if (source.id == self.selectedSourceID) { selectedMIDI = VIZRIsMIDI(source); break; }
 	}
-	self.midiHistoryLabel.hidden = !selectedMIDI;
+	self.midiHistoryLabel.hidden = NO;
+	self.midiHistoryLabel.stringValue = selectedMIDI ? @"MIDI HISTORY / COLOR" : @"AUDIO TRAILS / VIEW";
 	self.midiHistoryMenu.hidden = !selectedMIDI;
+	self.scopeTrailMenu.hidden = selectedMIDI;
+	self.scopeColorMenu.hidden = selectedMIDI;
+	self.midiColorMenu.hidden = !selectedMIDI;
+	self.scopeViewLabel.hidden = YES;
+	self.scopeViewMenu.hidden = selectedMIDI;
+	self.scopeZoomLabel.hidden = YES;
+	self.scopeZoomMenu.hidden = selectedMIDI;
+	self.secondaryColorWell.hidden = NO;
+	self.secondaryColorLabel.hidden = NO;
+	self.secondaryColorLabel.stringValue = selectedMIDI ? @"HIGH / SECONDARY COLOR" : @"TRAIL SECONDARY COLOR";
+	self.trailSpacingSlider.hidden = selectedMIDI;
+	self.trailSpacingLabel.hidden = selectedMIDI;
+	self.trailFadeSlider.hidden = selectedMIDI;
+	self.trailFadeLabel.hidden = selectedMIDI;
+	self.trailSpreadSlider.hidden = selectedMIDI;
+	self.trailSpreadLabel.hidden = selectedMIDI;
+	self.scopeLineWidthSlider.hidden = selectedMIDI;
+	self.scopeLineWidthLabel.hidden = selectedMIDI;
+	self.midiHueSpreadSlider.hidden = !selectedMIDI;
+	self.midiHueSpreadLabel.hidden = !selectedMIDI;
+	self.midiVelocityColorSlider.hidden = !selectedMIDI;
+	self.midiVelocityColorLabel.hidden = !selectedMIDI;
+	if (selectedMIDI) {
+		[self.midiColorMenu selectItemAtIndex:settings.midiColorMode];
+	} else {
+		const NSInteger trailCounts[] = { 0, 2, 4, 8, 12, 18, 24 };
+		NSInteger closestTrail = 0;
+		for (NSInteger index = 1; index < 7; ++index)
+			if (std::abs(trailCounts[index] - settings.scopeTrailCount) < std::abs(trailCounts[closestTrail] - settings.scopeTrailCount)) { closestTrail = index; }
+		[self.scopeTrailMenu selectItemAtIndex:closestTrail];
+		[self.scopeColorMenu selectItemAtIndex:settings.scopeColorMode];
+		[self.scopeViewMenu selectItemAtIndex:settings.scopeViewMode];
+		const CGFloat zoomChoices[] = { 0.5, 1.0, 2.0, 4.0, 8.0 };
+		NSInteger closestZoom = 0;
+		for (NSInteger index = 1; index < 5; ++index)
+			if (std::abs(zoomChoices[index] - settings.scopeZoom) < std::abs(zoomChoices[closestZoom] - settings.scopeZoom)) { closestZoom = index; }
+		[self.scopeZoomMenu selectItemAtIndex:closestZoom];
+	}
 }
 
 - (std::uint64_t)sourceIDForControl:(NSControl*)control
 {
-	if ([control isKindOfClass:[VIZRSourceListButton class]]) {
-		return [(VIZRSourceListButton*)control visualizerSourceID];
+	if ([control isKindOfClass:[VIZRVisualizerSourceListButton class]]) {
+		return [(VIZRVisualizerSourceListButton*)control visualizerSourceID];
 	}
 	return control.identifier.longLongValue;
 }
@@ -613,7 +884,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		if (VIZRIsMaster(source)) { continue; }
 		const std::uint64_t sourceID = source.id;
 		const CGFloat y = NSHeight(self.sourceListContent.bounds) - (++rowIndex) * rowHeight;
-		VIZRSourceListButton* toggle = [[VIZRSourceListButton alloc] initWithFrame:NSZeroRect];
+		VIZRVisualizerSourceListButton* toggle = [[VIZRVisualizerSourceListButton alloc] initWithFrame:NSZeroRect];
 		[toggle setButtonType:NSButtonTypeSwitch];
 		toggle.title = @"";
 		toggle.target = self;
@@ -622,13 +893,17 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		toggle.state = [self settingsForSourceID:sourceID].visible ? NSControlStateValueOn : NSControlStateValueOff;
 		toggle.frame = NSMakeRect(0, y + 4.0, 20.0, 20.0);
 		[self.sourceListContent addSubview:toggle];
-		VIZRSourceListButton* select = [[VIZRSourceListButton alloc] initWithFrame:NSZeroRect];
+		VIZRVisualizerSourceListButton* select = [[VIZRVisualizerSourceListButton alloc] initWithFrame:NSZeroRect];
 		select.title = VIZRSourceName(source);
 		select.target = self;
 		select.action = @selector(selectInspectorSource:);
 		select.visualizerSourceID = sourceID;
-		select.bezelStyle = NSBezelStyleTexturedRounded;
+		select.bezelStyle = NSBezelStyleTexturedSquare;
+		select.font = VIZRFont(10.0, NSFontWeightMedium);
 		select.alignment = NSTextAlignmentLeft;
+		if (sourceID == self.selectedSourceID) {
+			select.contentTintColor = [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0];
+		}
 		select.frame = NSMakeRect(24.0, y + 2.0, NSWidth(self.sourceListContent.bounds) - 24.0, 24.0);
 		[self.sourceListContent addSubview:select];
 	}
@@ -690,6 +965,47 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	// immutable copy throughout the frame prevents UI reads from starving the
 	// real-time publisher while it captures waveform/MIDI data.
 	_cachedSources = visualizer::logic::gRegistry.snapshots();
+	const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+	static const double hostTicksToSeconds = [] {
+		mach_timebase_info_data_t timebase{};
+		mach_timebase_info(&timebase);
+		return static_cast<double>(timebase.numer) / static_cast<double>(timebase.denom) / 1'000'000'000.0;
+	}();
+	const auto studioClock = visualizer::logic::gRegistry.transportClock(mach_continuous_time(), hostTicksToSeconds);
+	for (auto& source : _cachedSources) {
+		if (!VIZRIsMIDI(source)) { continue; }
+		VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:source.id];
+		if (studioClock.valid) {
+			source.transportBeat = studioClock.beat;
+			source.transportTempo = studioClock.tempo;
+			source.transportPlaying = studioClock.playing;
+			settings.displayedMIDITransportBeat = studioClock.beat;
+			settings.rawMIDITransportBeat = source.transportBeat;
+			settings.midiClockAnchorTime = now;
+			settings.observedMIDIEventCount = source.midiEventCount;
+			settings.hasMIDIClockAnchor = YES;
+			continue;
+		}
+		const bool beatChanged = !settings.hasMIDIClockAnchor || std::abs(source.transportBeat - settings.rawMIDITransportBeat) > 0.000001;
+		const bool eventChanged = !settings.hasMIDIClockAnchor || source.midiEventCount != settings.observedMIDIEventCount;
+		if (beatChanged || eventChanged) {
+			settings.displayedMIDITransportBeat = settings.hasMIDIClockAnchor
+				? std::max(settings.displayedMIDITransportBeat, source.transportBeat)
+				: source.transportBeat;
+			settings.midiClockAnchorTime = now;
+			settings.rawMIDITransportBeat = source.transportBeat;
+			settings.observedMIDIEventCount = source.midiEventCount;
+			settings.hasMIDIClockAnchor = YES;
+			if (eventChanged && !source.transportPlaying) { settings.midiFallbackUntil = now + 8.0; }
+		}
+		if (settings.hasMIDIClockAnchor && (source.transportPlaying || now < settings.midiFallbackUntil)) {
+			const double tempo = std::max(source.transportTempo, 1.0);
+			source.transportBeat = settings.displayedMIDITransportBeat + std::max(0.0, now - settings.midiClockAnchorTime) * tempo / 60.0;
+		} else {
+			settings.displayedMIDITransportBeat = source.transportBeat;
+			settings.midiClockAnchorTime = now;
+		}
+	}
 	[self refreshTrackMenuWithSources:_cachedSources];
 	[self setNeedsDisplay:YES];
 }
@@ -723,7 +1039,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (void)changeScale:(id)sender
 {
 	if (self.selectedSourceID != 0) {
-		VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+		VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
 		settings.widthScale = self.scaleSlider.doubleValue;
 		settings.heightScale = self.scaleSlider.doubleValue;
 	}
@@ -743,7 +1059,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (void)changePosition:(id)sender
 {
 	if (self.selectedSourceID != 0) {
-		VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+		VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
 		settings.offsetX = self.transformSnapButton.state == NSControlStateValueOn ? VIZRSnap(self.positionXSlider.doubleValue, 24.0) : self.positionXSlider.doubleValue;
 		settings.offsetY = self.transformSnapButton.state == NSControlStateValueOn ? VIZRSnap(self.positionYSlider.doubleValue, 24.0) : self.positionYSlider.doubleValue;
 		self.positionXSlider.doubleValue = settings.offsetX;
@@ -763,7 +1079,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (void)changeMIDIHistory:(id)sender
 {
 	if (self.selectedSourceID == 0) { return; }
-	VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
 	const NSInteger choice = self.midiHistoryMenu.indexOfSelectedItem;
 	if (choice < 4) {
 		settings.midiHistoryCount = 0;
@@ -775,9 +1091,77 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	[self setNeedsDisplay:YES];
 }
 
+- (void)changeScopeTrails:(id)sender
+{
+	if (self.selectedSourceID != 0) {
+		const NSInteger trailCounts[] = { 0, 2, 4, 8, 12, 18, 24 };
+		const NSInteger index = std::clamp<NSInteger>(self.scopeTrailMenu.indexOfSelectedItem, 0, 6);
+		[self settingsForSourceID:self.selectedSourceID].scopeTrailCount = trailCounts[index];
+	}
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeTrailDetail:(id)sender
+{
+	if (self.selectedSourceID == 0) { return; }
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+	settings.scopeTrailSpacing = self.trailSpacingSlider.doubleValue;
+	settings.scopeTrailFade = self.trailFadeSlider.doubleValue;
+	settings.scopeTrailSpread = self.trailSpreadSlider.doubleValue;
+	settings.scopeLineWidth = self.scopeLineWidthSlider.doubleValue;
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeScopeColor:(id)sender
+{
+	if (self.selectedSourceID != 0) { [self settingsForSourceID:self.selectedSourceID].scopeColorMode = self.scopeColorMenu.indexOfSelectedItem; }
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeScopeView:(id)sender
+{
+	if (self.selectedSourceID != 0) { [self settingsForSourceID:self.selectedSourceID].scopeViewMode = self.scopeViewMenu.indexOfSelectedItem; }
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeScopeZoom:(id)sender
+{
+	if (self.selectedSourceID != 0) {
+		const CGFloat zoomChoices[] = { 0.5, 1.0, 2.0, 4.0, 8.0 };
+		const NSInteger index = std::clamp<NSInteger>(self.scopeZoomMenu.indexOfSelectedItem, 0, 4);
+		[self settingsForSourceID:self.selectedSourceID].scopeZoom = zoomChoices[index];
+	}
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeMIDIColor:(id)sender
+{
+	if (self.selectedSourceID != 0) { [self settingsForSourceID:self.selectedSourceID].midiColorMode = self.midiColorMenu.indexOfSelectedItem; }
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeMIDIColorDetail:(id)sender
+{
+	if (self.selectedSourceID == 0) { return; }
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+	settings.midiHueSpread = self.midiHueSpreadSlider.doubleValue;
+	settings.midiVelocityColor = self.midiVelocityColorSlider.doubleValue;
+	[self setNeedsDisplay:YES];
+}
+
 - (void)changeColor:(id)sender
 {
-	if (self.selectedSourceID != 0) { [self settingsForSourceID:self.selectedSourceID].color = self.colorWell.color; }
+	if (self.selectedSourceID != 0) {
+		[self settingsForSourceID:self.selectedSourceID].color = self.colorWell.color;
+	}
+	[self setNeedsDisplay:YES];
+}
+
+- (void)changeSecondaryColor:(id)sender
+{
+	if (self.selectedSourceID != 0) {
+		[self settingsForSourceID:self.selectedSourceID].secondaryColor = self.secondaryColorWell.color;
+	}
 	[self setNeedsDisplay:YES];
 }
 
@@ -785,19 +1169,22 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 {
 	const std::uint64_t sourceID = sender == self.visibilityButton ? self.selectedSourceID : [self sourceIDForControl:sender];
 	if (sourceID == 0) { return; }
-	VIZRSourceSettings* settings = [self settingsForSourceID:sourceID];
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:sourceID];
+	// Do not rebuild and remove a row checkbox while AppKit is still finishing
+	// that checkbox's click. Update its model directly and keep the control alive.
 	settings.visible = sender.state == NSControlStateValueOn;
+	sender.state = settings.visible ? NSControlStateValueOn : NSControlStateValueOff;
 	self.selectionIsCleared = NO;
 	self.selectedSourceID = sourceID;
 	[self syncSelectedSourceControls];
-	[self refreshInspectorSourceList:_cachedSources];
+	if (sender == self.visibilityButton) { [self refreshInspectorSourceList:_cachedSources]; }
 	[self setNeedsDisplay:YES];
 }
 
 - (void)resetTransform:(id)sender
 {
 	if (self.selectedSourceID == 0) { return; }
-	VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
 	settings.widthScale = 1.0;
 	settings.heightScale = 1.0;
 	settings.offsetX = 0.0;
@@ -810,7 +1197,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (void)changeNoteStyle:(id)sender
 {
 	if (self.selectedSourceID != 0) {
-		VIZRSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
+		VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.selectedSourceID];
 		const NSInteger choice = self.emojiMenu.indexOfSelectedItem;
 		if (choice < 8) {
 			settings.noteShape = choice;
@@ -825,7 +1212,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 
 - (NSRect)transformedTile:(NSRect)tile sourceID:(std::uint64_t)sourceID
 {
-	VIZRSourceSettings* settings = [self settingsForSourceID:sourceID];
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:sourceID];
 	const CGFloat width = tile.size.width * settings.widthScale;
 	const CGFloat height = tile.size.height * settings.heightScale;
 	return NSMakeRect(NSMidX(tile) - width * 0.5 + settings.offsetX, NSMidY(tile) - height * 0.5 + settings.offsetY, width, height);
@@ -859,13 +1246,14 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		const CGFloat tolerance = std::clamp(visual.size.height * 0.10, 8.0, 22.0);
 		const CGFloat leftY = NSMidY(visual) + std::clamp(source.waveformLeft[sample] * static_cast<float>(sensitivity), -1.0F, 1.0F) * visual.size.height * 0.40;
 		const CGFloat rightY = NSMidY(visual) + std::clamp(source.waveformRight[sample] * static_cast<float>(sensitivity), -1.0F, 1.0F) * visual.size.height * 0.40;
-		return (std::abs(localPoint.y - leftY) <= tolerance || std::abs(localPoint.y - rightY) <= tolerance) ? source.id : 0;
+		if (std::abs(localPoint.y - leftY) <= tolerance || std::abs(localPoint.y - rightY) <= tolerance) { return source.id; }
+		return NSPointInRect(localPoint, visual) ? source.id : 0;
 	}
 
 	constexpr NSInteger firstNote = 36;
 	constexpr NSInteger visibleNotes = 48;
 	const std::uint64_t historySourceID = source.id == kVIZRCombinedMIDIID && self.selectedSourceID != 0 ? self.selectedSourceID : source.id;
-	VIZRSourceSettings* historySettings = [self settingsForSourceID:historySourceID];
+	VIZRVisualizerSourceSettings* historySettings = [self settingsForSourceID:historySourceID];
 	const auto spans = VIZRVisibleMIDISpans(source, historySettings.midiHistoryCount);
 	if (spans.empty()) { return 0; }
 	double beatsVisible = std::clamp(static_cast<double>(historySettings.pianoRollBeats), 4.0, 32.0);
@@ -884,7 +1272,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		const NSRect noteRect = NSMakeRect(x, visual.origin.y + (span.note - firstNote) * rowHeight + 1.0,
 			std::max(2.0, right - x), std::max(1.5, rowHeight - 2.0));
 		const std::uint64_t spanSourceID = span.sourceID == 0 ? source.id : span.sourceID;
-		VIZRSourceSettings* spanSettings = [self settingsForSourceID:spanSourceID];
+		VIZRVisualizerSourceSettings* spanSettings = [self settingsForSourceID:spanSourceID];
 		NSPoint pointForNote = localPoint;
 		if (source.id == kVIZRCombinedMIDIID) {
 			pointForNote = [self unrotatedPoint:pointForNote around:NSMakePoint(NSMidX(visual), NSMidY(visual)) rotation:spanSettings.rotation];
@@ -893,7 +1281,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		}
 		if (NSPointInRect(pointForNote, NSInsetRect(noteRect, -5.0, -5.0))) { return spanSourceID; }
 	}
-	return 0;
+	return NSPointInRect(localPoint, visual) ? source.id : 0;
 }
 
 - (std::vector<SourceSnapshot>)visibleSources
@@ -967,11 +1355,11 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	return VIZRIsMIDI(source) ? VIZRVisualPianoRoll : VIZRVisualOscilloscope;
 }
 
-- (VIZRSpectrogramBuffer*)spectrogramFor:(const SourceSnapshot&)source spectrum:(const Spectrum&)spectrum
+- (VIZRVisualizerSpectrogramBuffer*)spectrogramFor:(const SourceSnapshot&)source spectrum:(const Spectrum&)spectrum
 {
 	NSNumber* key = @(source.id);
-	VIZRSpectrogramBuffer* buffer = self.spectrograms[key];
-	if (buffer == nil) { buffer = [[VIZRSpectrogramBuffer alloc] init]; self.spectrograms[key] = buffer; }
+	VIZRVisualizerSpectrogramBuffer* buffer = self.spectrograms[key];
+	if (buffer == nil) { buffer = [[VIZRVisualizerSpectrogramBuffer alloc] init]; self.spectrograms[key] = buffer; }
 	// Advance only for a new non-silent audio buffer. A paused or silent track leaves
 	// the image exactly where it was instead of scrolling decorative pixels.
 	if (source.frames != buffer->lastFrames && source.peak > 0.0003F) {
@@ -995,20 +1383,10 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		const NSRect tile = [self transformedTile:tiles[index] sourceID:sources[index].id];
 		const std::uint64_t targetID = [self visualSourceAtPoint:point source:sources[index] tile:tile];
 		if (targetID != 0) {
-			// The selected visual is a toggle: a second click removes the editing
-			// border without needing an empty area of canvas to be available.
-			if (targetID == self.selectedSourceID) {
-				self.draggingSourceID = 0;
-				self.selectionIsCleared = YES;
-				self.selectedSourceID = 0;
-				[self syncSelectedSourceControls];
-				[self setNeedsDisplay:YES];
-				return;
-			}
 			self.selectionIsCleared = NO;
 			self.selectedSourceID = targetID;
 			[self syncSelectedSourceControls];
-			VIZRSourceSettings* settings = [self settingsForSourceID:targetID];
+			VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:targetID];
 			self.draggingSourceID = targetID;
 			self.dragStartPoint = point;
 			self.dragStartOffsetX = settings.offsetX;
@@ -1032,7 +1410,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	const CGFloat deltaX = point.x - self.dragStartPoint.x;
 	const CGFloat deltaY = point.y - self.dragStartPoint.y;
 	if (std::abs(deltaX) > 1.0 || std::abs(deltaY) > 1.0) { self.didDrag = YES; }
-	VIZRSourceSettings* settings = [self settingsForSourceID:self.draggingSourceID];
+	VIZRVisualizerSourceSettings* settings = [self settingsForSourceID:self.draggingSourceID];
 	settings.offsetX = self.dragStartOffsetX + deltaX;
 	settings.offsetY = self.dragStartOffsetY + deltaY;
 	if (self.transformSnapButton.state == NSControlStateValueOn) {
@@ -1054,12 +1432,12 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (void)drawRect:(NSRect)dirtyRect
 {
 	const NSRect bounds = self.bounds;
-	[[NSColor colorWithCalibratedRed:0.006 green:0.010 blue:0.024 alpha:1.0] setFill];
+	[[NSColor colorWithCalibratedWhite:0.12 alpha:1.0] setFill];
 	NSRectFill(bounds);
 	const auto& allSources = _cachedSources;
 	const auto sources = [self visibleSources];
 	const NSInteger palette = self.paletteMenu.indexOfSelectedItem;
-	VIZRDrawText(@"V I S U A L I Z E R   S T U D I O", NSMakeRect(24, NSHeight(bounds) - 40, 282, 22), [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold], VIZRColor(0, self.hueSlider.doubleValue, palette, 0.94));
+	VIZRDrawText(@"Visualizer", NSMakeRect(24, NSHeight(bounds) - 40, 282, 22), VIZRFont(17, NSFontWeightMedium), [NSColor colorWithWhite:0.90 alpha:1.0]);
 
 	const NSRect available = [self previewAvailableRect];
 	const NSRect canvas = VIZRFittedCanvas(available, self.canvasMenu.indexOfSelectedItem);
@@ -1071,7 +1449,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	[canvasPath stroke];
 	if (sources.empty()) {
 		NSString* message = allSources.size() == 1 && VIZRIsMaster(allSources.front()) ? @"Master Mix is hidden. Choose “Master only” or “All sources” in the Sources menu." : @"No sources match this filter.";
-		VIZRDrawText(message, NSMakeRect(24, NSMidY(canvas), NSWidth(bounds) - 48, 24), [NSFont systemFontOfSize:14 weight:NSFontWeightMedium], [NSColor colorWithWhite:0.68 alpha:1.0], NSTextAlignmentCenter);
+		VIZRDrawText(message, NSMakeRect(24, NSMidY(canvas), NSWidth(bounds) - 48, 24), VIZRFont(14, NSFontWeightMedium), [NSColor colorWithWhite:0.68 alpha:1.0], NSTextAlignmentCenter);
 		return;
 	}
 	[NSGraphicsContext saveGraphicsState];
@@ -1131,17 +1509,94 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		for (float& value : spectrum) { value = std::clamp(value * static_cast<float>(audioSensitivity), 0.0F, 1.0F); }
 	}
 	if (style == VIZRVisualOscilloscope) {
-		[[NSColor colorWithWhite:0.20 alpha:0.52] setStroke];
-		NSBezierPath* axis = [NSBezierPath bezierPath]; [axis moveToPoint:NSMakePoint(visual.origin.x, NSMidY(visual))]; [axis lineToPoint:NSMakePoint(NSMaxX(visual), NSMidY(visual))]; axis.lineWidth = 0.6; [axis stroke];
-		for (NSUInteger channel = 0; channel < 2; ++channel) {
-			const auto& values = channel == 0 ? source.waveformLeft : source.waveformRight;
-			NSBezierPath* path = [NSBezierPath bezierPath];
-			for (std::size_t point = 0; point < values.size(); ++point) {
-				const CGFloat x = visual.origin.x + visual.size.width * point / static_cast<CGFloat>(values.size() - 1);
-				const CGFloat y = NSMidY(visual) + std::clamp(values[point] * static_cast<float>(audioSensitivity), -1.0F, 1.0F) * visual.size.height * 0.40;
-				point == 0 ? [path moveToPoint:NSMakePoint(x, y)] : [path lineToPoint:NSMakePoint(x, y)];
+		VIZRVisualizerSourceSettings* scopeSettings = [self settingsForSourceID:source.id];
+		const NSInteger trailCount = std::clamp<NSInteger>(scopeSettings.scopeTrailCount, 0, 24);
+		const NSInteger scopeView = std::clamp<NSInteger>(scopeSettings.scopeViewMode, VIZRScopeOverlay, VIZRScopeXY);
+		const CGFloat zoom = std::clamp(scopeSettings.scopeZoom, 0.5, 8.0);
+		const std::size_t availablePoints = source.waveformLeft.size();
+		const std::size_t visiblePoints = std::clamp<std::size_t>(static_cast<std::size_t>(availablePoints / zoom), 24, availablePoints);
+		const std::size_t startPoint = (availablePoints - visiblePoints) / 2;
+		NSColor* secondaryScopeColor = scopeSettings.secondaryColor ?: VIZRShiftedColor(accent, 0.34, 1.0);
+		auto scopeColor = [&] (NSUInteger channel, NSInteger trail, CGFloat alpha) -> NSColor*
+		{
+			const CGFloat progress = trailCount == 0 ? 0.0 : static_cast<CGFloat>(trail) / trailCount;
+			switch (scopeSettings.scopeColorMode) {
+				case VIZRScopeColorSpectrum:
+					return VIZRShiftedColor(accent, (progress - 0.5) * 0.72 + channel * 0.06, alpha);
+				case VIZRScopeColorRandom:
+					return VIZRRandomColor(source.id ^ (channel << 32U) ^ static_cast<std::uint64_t>(trail + 17), alpha);
+				case VIZRScopeColorCustom:
+					return [[accent blendedColorWithFraction:progress ofColor:secondaryScopeColor] colorWithAlphaComponent:alpha];
+				case VIZRScopeColorTrack:
+				default:
+					return [accent colorWithAlphaComponent:alpha];
 			}
-			[[accent colorWithAlphaComponent:channel == 0 ? 0.96 : 0.42] setStroke]; path.lineWidth = channel == 0 ? 1.45 : 0.9; [path stroke];
+		};
+		auto drawAxis = [&] (CGFloat y)
+		{
+			[[NSColor colorWithWhite:0.20 alpha:0.52] setStroke];
+			NSBezierPath* axis = [NSBezierPath bezierPath];
+			[axis moveToPoint:NSMakePoint(visual.origin.x, y)];
+			[axis lineToPoint:NSMakePoint(NSMaxX(visual), y)];
+			axis.lineWidth = 0.6;
+			[axis stroke];
+		};
+		auto sampleForLane = [&] (NSInteger lane, std::size_t point, std::size_t offset) -> float
+		{
+			const auto index = startPoint + (point + offset) % visiblePoints;
+			const float left = source.waveformLeft[index];
+			const float right = source.waveformRight[index];
+			return lane == 0 ? left : (lane == 1 ? right : (left + right) * 0.5F);
+		};
+		auto drawWaveLine = [&] (NSInteger lane, CGFloat centreY, CGFloat amplitude, CGFloat mainAlpha)
+		{
+			const NSUInteger colourChannel = lane == 1 ? 1U : 0U;
+			for (NSInteger trail = trailCount; trail >= 0; --trail) {
+				NSBezierPath* path = [NSBezierPath bezierPath];
+				const std::size_t sampleOffset = static_cast<std::size_t>(trail * scopeSettings.scopeTrailSpacing + lane * 2) % visiblePoints;
+				for (std::size_t point = 0; point < visiblePoints; ++point) {
+					const CGFloat x = visual.origin.x + visual.size.width * point / static_cast<CGFloat>(visiblePoints - 1) - trail * scopeSettings.scopeTrailSpread;
+					const auto sample = sampleForLane(lane, point, sampleOffset);
+					const CGFloat y = centreY + std::clamp(sample * static_cast<float>(audioSensitivity), -1.0F, 1.0F) * amplitude + trail * scopeSettings.scopeTrailSpread * 0.65;
+					point == 0 ? [path moveToPoint:NSMakePoint(x, y)] : [path lineToPoint:NSMakePoint(x, y)];
+				}
+				const CGFloat fade = trail == 0 ? mainAlpha : scopeSettings.scopeTrailFade *
+					(1.0 - 0.86 * static_cast<CGFloat>(trail - 1) / std::max<NSInteger>(1, trailCount));
+				[scopeColor(colourChannel, trail, fade) setStroke];
+				path.lineWidth = trail == 0 ? scopeSettings.scopeLineWidth : std::max<CGFloat>(0.35, scopeSettings.scopeLineWidth * 0.52);
+				[path stroke];
+			}
+		};
+		if (scopeView == VIZRScopeXY) {
+			[[NSColor colorWithWhite:0.20 alpha:0.52] setStroke];
+			NSBezierPath* horizontal = [NSBezierPath bezierPath]; [horizontal moveToPoint:NSMakePoint(visual.origin.x, NSMidY(visual))]; [horizontal lineToPoint:NSMakePoint(NSMaxX(visual), NSMidY(visual))]; horizontal.lineWidth = 0.6; [horizontal stroke];
+			NSBezierPath* vertical = [NSBezierPath bezierPath]; [vertical moveToPoint:NSMakePoint(NSMidX(visual), visual.origin.y)]; [vertical lineToPoint:NSMakePoint(NSMidX(visual), NSMaxY(visual))]; vertical.lineWidth = 0.6; [vertical stroke];
+			for (NSInteger trail = trailCount; trail >= 0; --trail) {
+				NSBezierPath* path = [NSBezierPath bezierPath];
+				const std::size_t sampleOffset = static_cast<std::size_t>(trail * scopeSettings.scopeTrailSpacing) % visiblePoints;
+				for (std::size_t point = 0; point < visiblePoints; ++point) {
+					const CGFloat x = NSMidX(visual) + std::clamp(sampleForLane(0, point, sampleOffset) * static_cast<float>(audioSensitivity), -1.0F, 1.0F) * visual.size.width * 0.44 - trail * scopeSettings.scopeTrailSpread;
+					const CGFloat y = NSMidY(visual) + std::clamp(sampleForLane(1, point, sampleOffset) * static_cast<float>(audioSensitivity), -1.0F, 1.0F) * visual.size.height * 0.44 + trail * scopeSettings.scopeTrailSpread * 0.65;
+					point == 0 ? [path moveToPoint:NSMakePoint(x, y)] : [path lineToPoint:NSMakePoint(x, y)];
+				}
+				const CGFloat fade = trail == 0 ? 0.96 : scopeSettings.scopeTrailFade *
+					(1.0 - 0.86 * static_cast<CGFloat>(trail - 1) / std::max<NSInteger>(1, trailCount));
+				[scopeColor(0, trail, fade) setStroke];
+				path.lineWidth = trail == 0 ? scopeSettings.scopeLineWidth : std::max<CGFloat>(0.35, scopeSettings.scopeLineWidth * 0.52);
+				[path stroke];
+			}
+		} else if (scopeView == VIZRScopeMono) {
+			drawAxis(NSMidY(visual));
+			drawWaveLine(2, NSMidY(visual), visual.size.height * 0.40, 0.96);
+		} else if (scopeView == VIZRScopeSplit) {
+			drawAxis(visual.origin.y + visual.size.height * 0.25);
+			drawAxis(visual.origin.y + visual.size.height * 0.75);
+			drawWaveLine(0, visual.origin.y + visual.size.height * 0.25, visual.size.height * 0.19, 0.96);
+			drawWaveLine(1, visual.origin.y + visual.size.height * 0.75, visual.size.height * 0.19, 0.72);
+		} else {
+			drawAxis(NSMidY(visual));
+			drawWaveLine(0, NSMidY(visual), visual.size.height * 0.40, 0.96);
+			drawWaveLine(1, NSMidY(visual), visual.size.height * 0.40, 0.42);
 		}
 		return;
 	}
@@ -1155,7 +1610,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		return;
 	}
 	if (style == VIZRVisualSpectrogram) {
-		VIZRSpectrogramBuffer* buffer = [self spectrogramFor:source spectrum:spectrum];
+		VIZRVisualizerSpectrogramBuffer* buffer = [self spectrogramFor:source spectrum:spectrum];
 		const CGFloat cellWidth = visual.size.width / kSpectrumBins;
 		const CGFloat cellHeight = visual.size.height / kSpectrogramRows;
 		for (std::size_t row = 0; row < kSpectrogramRows; ++row) {
@@ -1300,7 +1755,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	constexpr NSInteger visibleNotes = 48;
 	const double currentBeat = source.transportBeat;
 	const std::uint64_t historySourceID = source.id == kVIZRCombinedMIDIID && self.selectedSourceID != 0 ? self.selectedSourceID : source.id;
-	VIZRSourceSettings* historySettings = [self settingsForSourceID:historySourceID];
+	VIZRVisualizerSourceSettings* historySettings = [self settingsForSourceID:historySourceID];
 	const auto spans = VIZRVisibleMIDISpans(source, historySettings.midiHistoryCount);
 	double beatsVisible = std::clamp(static_cast<double>(historySettings.pianoRollBeats), 4.0, 32.0);
 	if (historySettings.midiHistoryCount > 0 && !spans.empty()) {
@@ -1321,8 +1776,29 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 		const CGFloat right = visual.origin.x + static_cast<CGFloat>((std::min(spanEnd, endBeat) - startBeat) / beatsVisible) * visual.size.width;
 		const CGFloat y = visual.origin.y + (span.note - firstNote) * rowHeight + 1.0;
 		const std::uint64_t spanSourceID = span.sourceID == 0 ? source.id : span.sourceID;
-		VIZRSourceSettings* sourceSettings = [self settingsForSourceID:spanSourceID];
+		VIZRVisualizerSourceSettings* sourceSettings = [self settingsForSourceID:spanSourceID];
 		NSColor* noteAccent = source.id == kVIZRCombinedMIDIID ? [self accentForSourceID:spanSourceID fallbackIndex:static_cast<NSUInteger>(spanSourceID % 13U)] : accent;
+		NSColor* lowNoteColor = sourceSettings.color ?: noteAccent;
+		NSColor* highNoteColor = sourceSettings.secondaryColor ?: VIZRShiftedColor(lowNoteColor, 0.34, 1.0);
+		switch (sourceSettings.midiColorMode) {
+			case VIZRMIDIColorSpectrum:
+				noteAccent = VIZRShiftedColor(lowNoteColor,
+					(static_cast<CGFloat>(span.note % 12U) / 11.0 - 0.5) * sourceSettings.midiHueSpread, 1.0);
+				break;
+			case VIZRMIDIColorGradient:
+				noteAccent = [lowNoteColor blendedColorWithFraction:std::clamp<CGFloat>(
+					static_cast<CGFloat>(span.note - firstNote) / (visibleNotes - 1), 0.0, 1.0) ofColor:highNoteColor];
+				break;
+			case VIZRMIDIColorRandom:
+				noteAccent = VIZRRandomColor(span.sequence ^ spanSourceID ^ (static_cast<std::uint64_t>(span.note) << 24U), 1.0);
+				break;
+			case VIZRMIDIColorCustom:
+				noteAccent = [lowNoteColor blendedColorWithFraction:static_cast<CGFloat>(span.note % 12U) / 11.0 ofColor:highNoteColor];
+				break;
+			case VIZRMIDIColorTrack:
+			default:
+				break;
+		}
 		NSRect noteRect = NSMakeRect(x, y, std::max(2.0, right - x), std::max(1.5, rowHeight - 2.0));
 		if (source.id == kVIZRCombinedMIDIID) {
 			noteRect = NSMakeRect(NSMidX(visual) + (noteRect.origin.x - NSMidX(visual)) * sourceSettings.widthScale + sourceSettings.offsetX,
@@ -1330,6 +1806,8 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 				noteRect.size.width * sourceSettings.widthScale, noteRect.size.height * sourceSettings.heightScale);
 		}
 		const CGFloat noteEnergy = std::clamp(static_cast<CGFloat>(span.velocity) / 127.0 * sourceSettings.sensitivity, 0.0, 1.0);
+		noteAccent = [noteAccent blendedColorWithFraction:(1.0 - noteEnergy) * sourceSettings.midiVelocityColor * 0.72
+			ofColor:NSColor.blackColor];
 		const CGFloat alpha = 0.25 + noteEnergy * 0.72;
 		const BOOL rotateCombinedTrack = source.id == kVIZRCombinedMIDIID && std::abs(sourceSettings.rotation) > 0.001;
 		if (rotateCombinedTrack) {
@@ -1354,8 +1832,10 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (unsigned)interfaceVersion { return 0; }
 - (NSView*)uiViewForAudioUnit:(AudioUnit)audioUnit withSize:(NSSize)preferredSize
 {
-	const NSSize size = NSMakeSize(std::max<CGFloat>(preferredSize.width, 1200.0), std::max<CGFloat>(preferredSize.height, 740.0));
+	const CGFloat requestedWidth = preferredSize.width > 0.0 ? preferredSize.width : 1200.0;
+	const CGFloat requestedHeight = preferredSize.height > 0.0 ? preferredSize.height : 920.0;
+	const NSSize size = NSMakeSize(std::max<CGFloat>(requestedWidth, 820.0), std::max<CGFloat>(requestedHeight, 620.0));
 	return [[VIZRVisualizerView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height) audioUnit:audioUnit];
 }
-- (NSString*)description { return @"Visualizer Studio View"; }
+- (NSString*)description { return @"Visualizer View"; }
 @end

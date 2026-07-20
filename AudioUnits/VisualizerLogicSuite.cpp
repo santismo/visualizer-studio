@@ -10,6 +10,7 @@
 #include "LogicSourceRegistry.h"
 
 #include <CoreMIDI/MIDIServices.h>
+#include <mach/mach_time.h>
 
 #include <algorithm>
 #include <array>
@@ -150,7 +151,13 @@ private:
 class VisualizerMIDISource final : public ausdk::AUBase {
 public:
 	// One silent output bus gives Logic a render clock while MIDI travels via the output callback.
-	explicit VisualizerMIDISource(AudioComponentInstance instance) : AUBase(instance, 0, 1) {}
+	explicit VisualizerMIDISource(AudioComponentInstance instance) : AUBase(instance, 0, 1)
+	{
+		mach_timebase_info_data_t timebase{};
+		mach_timebase_info(&timebase);
+		hostTicksToSeconds_ = static_cast<double>(timebase.numer) / static_cast<double>(timebase.denom) / 1'000'000'000.0;
+		beatAnchorHostTime_.store(mach_continuous_time(), std::memory_order_relaxed);
+	}
 
 	bool StreamFormatWritable(AudioUnitScope, AudioUnitElement) override { return false; }
 	bool CanScheduleParameters() const noexcept AUSDK_RTSAFE override { return false; }
@@ -163,10 +170,31 @@ public:
 		const UInt8 messageType = statusByte & 0xF0U;
 		const UInt8 length = (messageType == 0xC0U || messageType == 0xD0U) ? 2 : 3;
 		const UInt64 eventNumber = eventCount_.fetch_add(1, std::memory_order_relaxed) + 1;
-		const double tempo = currentTempo_.load(std::memory_order_relaxed);
+		double tempo = currentTempo_.load(std::memory_order_relaxed);
 		const double sampleRate = sampleRate_.load(std::memory_order_relaxed);
-		const double eventBeat = currentBeat_.load(std::memory_order_relaxed) +
-			static_cast<double>(offset) * tempo / (60.0 * std::max(sampleRate, 1.0));
+		const std::uint64_t now = mach_continuous_time();
+		auto studioClock = visualizer::logic::gRegistry.transportClock(now, hostTicksToSeconds_);
+		if (!studioClock.valid) {
+			const std::uint64_t anchor = beatAnchorHostTime_.load(std::memory_order_relaxed);
+			const double elapsed = now >= anchor ? static_cast<double>(now - anchor) * hostTicksToSeconds_ : 0.0;
+			const double initialVisualBeat = currentBeat_.load(std::memory_order_relaxed) + elapsed * tempo / 60.0;
+			// A MIDI-only graph may receive events before Logic renders either Studio
+			// or the silent MIDI output bus. Let that first event establish the shared
+			// timeline so all taps and the UI agree without an Audio Source wake-up.
+			visualizer::logic::gRegistry.publishTransportClock(initialVisualBeat, tempo, false, now,
+				hostTicksToSeconds_, false);
+			studioClock = visualizer::logic::gRegistry.transportClock(now, hostTicksToSeconds_);
+		}
+		double eventBeat = 0.0;
+		if (studioClock.valid) {
+			tempo = studioClock.tempo;
+			eventBeat = studioClock.beat;
+		} else {
+			const std::uint64_t anchor = beatAnchorHostTime_.load(std::memory_order_relaxed);
+			const double elapsed = now >= anchor ? static_cast<double>(now - anchor) * hostTicksToSeconds_ : 0.0;
+			eventBeat = currentBeat_.load(std::memory_order_relaxed) + elapsed * tempo / 60.0;
+		}
+		eventBeat += static_cast<double>(offset) * tempo / (60.0 * std::max(sampleRate, 1.0));
 		telemetry_.publishMIDI(statusByte, firstDataByte, secondDataByte, eventNumber, eventBeat);
 
 		const UInt32 write = writeIndex_.load(std::memory_order_relaxed);
@@ -243,17 +271,22 @@ public:
 			beat = samplePosition * tempo / (60.0 * sampleRate);
 		}
 		if (!hasTransport) { playing = (timeStamp.mFlags & kAudioTimeStampSampleTimeValid) != 0U; }
+		const auto studioClock = visualizer::logic::gRegistry.transportClock(mach_continuous_time(), hostTicksToSeconds_);
+		if (studioClock.valid) {
+			beat = studioClock.beat;
+			tempo = studioClock.tempo;
+			playing = studioClock.playing;
+		}
 		currentBeat_.store(beat, std::memory_order_relaxed);
 		currentTempo_.store(tempo > 1.0 ? tempo : 120.0, std::memory_order_relaxed);
 		sampleRate_.store(sampleRate, std::memory_order_relaxed);
+		beatAnchorHostTime_.store(mach_continuous_time(), std::memory_order_relaxed);
 		const bool isPlaying = playing != false;
-		const bool resetForNewTransportPass = isPlaying && (!wasPlaying_ || transportChanged != false);
-		if (resetForNewTransportPass) {
-			telemetry_.resetMIDIForTransport(beat, tempo, isPlaying);
-		} else {
-			telemetry_.publishMIDITransport(beat, tempo, isPlaying);
-		}
-		wasPlaying_ = isPlaying;
+		// MIDIEvent already records each note against the shared monotonic visual
+		// clock. Never clear or republish the queue at a transport boundary: Logic
+		// may deliver the first events before its Play callback, which previously
+		// moved those notes onto two incompatible timelines or erased them entirely.
+		telemetry_.publishMIDITransport(beat, tempo, isPlaying);
 
 		const UInt32 write = writeIndex_.load(std::memory_order_acquire);
 		UInt32 read = readIndex_.load(std::memory_order_relaxed);
@@ -263,13 +296,6 @@ public:
 		MIDIPacket* packet = MIDIPacketListInit(packetList);
 		while (read != write) {
 			const Event& event = events_[read % kQueueCapacity];
-			// Hosts may dispatch events before the render pass that announces a
-			// new transport start. Reapply only that current pass after clearing
-			// the old timeline so the first audible notes remain visible.
-			if (resetForNewTransportPass) {
-				const double eventBeat = beat + static_cast<double>(event.offset) * tempo / (60.0 * sampleRate);
-				telemetry_.publishMIDI(event.status, event.data1, event.data2, event.sequence, eventBeat);
-			}
 			const UInt8 bytes[] = { event.status, event.data1, event.data2 };
 			if (outputCallback_.midiOutputCallback != nullptr) {
 				MIDIPacket* added = MIDIPacketListAdd(packetList, packetStorage.size(), packet,
@@ -297,15 +323,21 @@ private:
 	std::atomic<double> currentBeat_{ 0.0 };
 	std::atomic<double> currentTempo_{ 120.0 };
 	std::atomic<double> sampleRate_{ 44100.0 };
+	std::atomic<std::uint64_t> beatAnchorHostTime_{ 0 };
+	double hostTicksToSeconds_{ 1.0e-9 };
 	AUMIDIOutputCallbackStruct outputCallback_{};
-	bool wasPlaying_{ false };
 	bool hasContextName_{ false };
 	SourceWriter telemetry_{ SignalType::MIDI, "MIDI Source" };
 };
 
 class VisualizerStudioMaster final : public ausdk::AUEffectBase {
 public:
-	explicit VisualizerStudioMaster(AudioComponentInstance instance) : AUEffectBase(instance, true) {}
+	explicit VisualizerStudioMaster(AudioComponentInstance instance) : AUEffectBase(instance, true)
+	{
+		mach_timebase_info_data_t timebase{};
+		mach_timebase_info(&timebase);
+		hostTicksToSeconds_ = static_cast<double>(timebase.numer) / static_cast<double>(timebase.denom) / 1'000'000'000.0;
+	}
 
 	UInt32 SupportedNumChannels(const AUChannelInfo** outInfo) override
 	{
@@ -316,6 +348,36 @@ public:
 	OSStatus ProcessBufferLists(AudioUnitRenderActionFlags& actionFlags, const AudioBufferList& input,
 		AudioBufferList& output, UInt32 frames) AUSDK_RTSAFE override
 	{
+		double beat = lastClockBeat_;
+		double tempo = lastClockTempo_;
+		Boolean playing = false;
+		Boolean transportChanged = false;
+		Boolean cycling = false;
+		double timelineSample = 0.0;
+		double cycleStart = 0.0;
+		double cycleEnd = 0.0;
+		const bool hasBeat = CallHostBeatAndTempo(&beat, &tempo) == noErr;
+		const bool hasTransport = CallHostTransportState(&playing, &transportChanged, &timelineSample,
+			&cycling, &cycleStart, &cycleEnd) == noErr;
+		const AudioStreamBasicDescription format = GetStreamFormat(kAudioUnitScope_Output, 0);
+		const double sampleRate = format.mSampleRate > 1.0 ? format.mSampleRate : 44100.0;
+		if (!hasBeat) {
+			beat = clockInitialized_ && lastClockPlaying_
+				? lastClockBeat_ + static_cast<double>(frames) * lastClockTempo_ / (60.0 * sampleRate)
+				: timelineSample * tempo / (60.0 * sampleRate);
+		}
+		if (!hasTransport) { playing = lastClockPlaying_; }
+		const bool isPlaying = playing != false;
+		const double expectedBeat = lastClockBeat_ + (lastClockPlaying_
+			? static_cast<double>(frames) * lastClockTempo_ / (60.0 * sampleRate) : 0.0);
+		const bool discontinuity = !clockInitialized_ || transportChanged != false || isPlaying != lastClockPlaying_ ||
+			(isPlaying && std::abs(beat - expectedBeat) > 0.5);
+		visualizer::logic::gRegistry.publishTransportClock(beat, tempo, isPlaying, mach_continuous_time(),
+			hostTicksToSeconds_, discontinuity);
+		lastClockBeat_ = beat;
+		lastClockTempo_ = tempo > 1.0 ? tempo : 120.0;
+		lastClockPlaying_ = isPlaying;
+		clockInitialized_ = true;
 		const Level level = copyAndMeasure(input, output);
 		const UInt64 totalFrames = framesRendered_.fetch_add(frames, std::memory_order_relaxed) + frames;
 		telemetry_.publishAudio(level.peak, level.rms, input.mNumberBuffers, totalFrames, level.left, level.right);
@@ -358,6 +420,11 @@ public:
 
 private:
 	std::atomic<UInt64> framesRendered_{ 0 };
+	double lastClockBeat_{};
+	double lastClockTempo_{ 120.0 };
+	double hostTicksToSeconds_{ 1.0e-9 };
+	bool lastClockPlaying_{};
+	bool clockInitialized_{};
 	SourceWriter telemetry_{ SignalType::Master, "Master Mix" };
 };
 

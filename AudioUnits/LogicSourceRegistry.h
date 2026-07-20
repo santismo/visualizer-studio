@@ -20,7 +20,7 @@
 
 namespace visualizer::logic {
 
-constexpr std::size_t kMaxSources = 64;
+constexpr std::size_t kMaxSources = 128;
 constexpr std::size_t kLabelCapacity = 96;
 constexpr std::size_t kWaveformSize = 256;
 constexpr std::size_t kMIDINoteCount = 128;
@@ -80,6 +80,15 @@ struct SourceSnapshot {
 	std::uint64_t midiEventCount{};
 };
 
+struct TransportClockSnapshot {
+	double beat{};
+	double tempo{ 120.0 };
+	std::uint64_t hostTime{};
+	std::uint64_t generation{};
+	bool playing{};
+	bool valid{};
+};
+
 struct alignas(8) SourceSlot {
 	// Atomic references are used because this plain-data struct is mapped into
 	// multiple Logic execution contexts. No component-local C++ atomics live in
@@ -120,6 +129,12 @@ struct alignas(8) SharedRegistryHeader {
 	std::uint32_t reserved{};
 	std::uint64_t nextID{ 1 };
 	std::uint64_t activeSession{ 1 };
+	std::uint32_t transportWriteInProgress{};
+	std::uint32_t transportPlaying{};
+	std::uint64_t transportGeneration{ 1 };
+	std::uint64_t transportHostTime{};
+	double transportBeat{};
+	double transportTempo{ 120.0 };
 };
 
 struct alignas(8) SharedRegistryPage {
@@ -127,9 +142,11 @@ struct alignas(8) SharedRegistryPage {
 	std::array<SourceSlot, kMaxSources> slots{};
 };
 
-constexpr char kSharedRegistryPathFormat[] = "/tmp/vizr-logic-%u-v5.bin";
-constexpr std::uint32_t kSharedRegistryMagic = 0x565A4C52; // VZLR
-constexpr std::uint32_t kSharedRegistryVersion = 5;
+// The current release uses its own transport page so taps from older builds
+// cannot appear in the current Visualizer source list (or vice versa).
+constexpr char kSharedRegistryPathFormat[] = "/tmp/vizr-logic-%u-v8.bin";
+constexpr std::uint32_t kSharedRegistryMagic = 0x565A5352; // VZSR
+constexpr std::uint32_t kSharedRegistryVersion = 8;
 
 inline bool VIZRTryLockSlot(SourceSlot& slot) noexcept
 {
@@ -159,10 +176,29 @@ public:
 	Registry(const Registry&) = delete;
 	Registry& operator=(const Registry&) = delete;
 
-	std::uint32_t acquireSlot()
+	std::uint32_t acquireSlot(std::uint64_t id, SignalType type)
 	{
 		std::atomic_ref<std::uint32_t> nextSlot(page_->header.nextSlot);
-		return nextSlot.fetch_add(1, std::memory_order_relaxed) % kMaxSources;
+		const std::uint32_t start = nextSlot.fetch_add(1, std::memory_order_relaxed) % kMaxSources;
+		for (std::uint32_t offset = 0; offset < kMaxSources; ++offset) {
+			const std::uint32_t index = (start + offset) % kMaxSources;
+			auto& candidate = page_->slots[index];
+			if (!VIZRTryLockSlot(candidate)) { continue; }
+			if (candidate.active == 0) {
+				VIZRSlotSequence(candidate).fetch_add(1, std::memory_order_release);
+				candidate.active = 1;
+				candidate.id = id;
+				candidate.type = static_cast<std::uint32_t>(type);
+				candidate.session = activeSession();
+				VIZRSlotSequence(candidate).fetch_add(1, std::memory_order_release);
+				VIZRUnlockSlot(candidate);
+				return index;
+			}
+			VIZRUnlockSlot(candidate);
+		}
+		// A genuinely full registry is exceptional. Keep the old bounded behaviour,
+		// but only after every inactive slot has been considered.
+		return start;
 	}
 
 	std::uint64_t acquireID(SignalType type)
@@ -175,12 +211,70 @@ public:
 	std::uint64_t beginMasterSession()
 	{
 		std::atomic_ref<std::uint64_t> activeSession(page_->header.activeSession);
-		return activeSession.fetch_add(1, std::memory_order_acq_rel) + 1;
+		const std::uint64_t newSession = activeSession.fetch_add(1, std::memory_order_acq_rel) + 1;
+		// MIDI sources may already be open when Studio is inserted or reopened.
+		// Adopt those live slots immediately instead of hiding them until Logic
+		// happens to render another audio source.
+		for (auto& slot : page_->slots) {
+			if (!VIZRTryLockSlot(slot)) { continue; }
+			if (slot.active == 1 && slot.id != 0 && slot.type != static_cast<std::uint32_t>(SignalType::Master)) {
+				VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
+				slot.session = newSession;
+				VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
+			}
+			VIZRUnlockSlot(slot);
+		}
+		return newSession;
 	}
 
 	std::uint64_t activeSession() const
 	{
 		return std::atomic_ref<std::uint64_t>(page_->header.activeSession).load(std::memory_order_acquire);
+	}
+
+	void publishTransportClock(double beat, double tempo, bool playing, std::uint64_t hostTime,
+		double hostTicksToSeconds, bool discontinuity) noexcept
+	{
+		std::atomic_ref<std::uint32_t> lock(page_->header.transportWriteInProgress);
+		std::uint32_t expected = 0;
+		if (!lock.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) { return; }
+		if (discontinuity) { ++page_->header.transportGeneration; }
+		// The piano roll needs a continuous visual timeline, not Logic's song beat.
+		// Song beat can jump backwards on Play, loop, seek, or cycle boundaries while
+		// MIDI callbacks from the old/new render pass are still in flight. Advance the
+		// shared visual beat from its previous monotonic host-time anchor instead, so
+		// every tap and Studio always timestamps against the same non-jumping clock.
+		double visualBeat = beat;
+		if (page_->header.transportHostTime != 0 && hostTime >= page_->header.transportHostTime) {
+			const double oldTempo = page_->header.transportTempo > 1.0 ? page_->header.transportTempo : 120.0;
+			visualBeat = page_->header.transportBeat +
+				static_cast<double>(hostTime - page_->header.transportHostTime) * hostTicksToSeconds * oldTempo / 60.0;
+		}
+		page_->header.transportBeat = visualBeat;
+		page_->header.transportHostTime = hostTime;
+		page_->header.transportTempo = tempo > 1.0 ? tempo : 120.0;
+		page_->header.transportPlaying = playing ? 1U : 0U;
+		lock.store(0, std::memory_order_release);
+	}
+
+	TransportClockSnapshot transportClock(std::uint64_t now, double hostTicksToSeconds) const noexcept
+	{
+		TransportClockSnapshot result;
+		auto& mutableHeader = const_cast<SharedRegistryHeader&>(page_->header);
+		std::atomic_ref<std::uint32_t> lock(mutableHeader.transportWriteInProgress);
+		std::uint32_t expected = 0;
+		if (!lock.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) { return result; }
+		result.beat = mutableHeader.transportBeat;
+		result.tempo = mutableHeader.transportTempo > 1.0 ? mutableHeader.transportTempo : 120.0;
+		result.playing = mutableHeader.transportPlaying == 1;
+		result.hostTime = mutableHeader.transportHostTime;
+		result.generation = mutableHeader.transportGeneration;
+		lock.store(0, std::memory_order_release);
+		result.valid = result.hostTime != 0 && now >= result.hostTime;
+		if (result.valid) {
+			result.beat += static_cast<double>(now - result.hostTime) * hostTicksToSeconds * result.tempo / 60.0;
+		}
+		return result;
 	}
 
 	SourceSlot& slot(std::uint32_t index) { return page_->slots[index % kMaxSources]; }
@@ -195,7 +289,12 @@ public:
 			auto& slot = const_cast<SourceSlot&>(readOnlySlot);
 			// UI reads take this short lock only once per display frame. A source
 			// writer simply skips that one telemetry buffer rather than blocking audio.
-			if (!VIZRTryLockSlot(slot)) { continue; }
+			bool locked = false;
+			for (std::uint32_t attempt = 0; attempt < 32 && !locked; ++attempt) {
+				locked = VIZRTryLockSlot(slot);
+				if (!locked) { std::this_thread::yield(); }
+			}
+			if (!locked) { continue; }
 			const auto before = VIZRSlotSequence(slot).load(std::memory_order_acquire);
 			if (before == 0 || (before & 1U) != 0U) {
 				VIZRUnlockSlot(slot);
@@ -227,7 +326,12 @@ public:
 			snapshot.midiEventCount = slot.midiEventCount;
 			const auto after = VIZRSlotSequence(slot).load(std::memory_order_acquire);
 			VIZRUnlockSlot(slot);
-			if (before == after && snapshot.active && snapshot.id != 0 && snapshot.session == activeSession) { results.push_back(snapshot); }
+			// Source taps remain valid across a Studio UI/master reinsertion. A source
+			// that is MIDI-only may receive no render callback with which to adopt the
+			// new session, so filtering it here would make it disappear until an audio
+			// plug-in happened to wake the graph. Master instances remain session-bound.
+			const bool sessionMatches = snapshot.type != static_cast<std::uint32_t>(SignalType::Master) || snapshot.session == activeSession;
+			if (before == after && snapshot.active && snapshot.id != 0 && sessionMatches) { results.push_back(snapshot); }
 		}
 		return results;
 	}
@@ -247,6 +351,12 @@ private:
 		page.header.version = kSharedRegistryVersion;
 		page.header.nextID = 1;
 		page.header.activeSession = 1;
+		page.header.transportWriteInProgress = 0;
+		page.header.transportPlaying = 0;
+		page.header.transportGeneration = 1;
+		page.header.transportHostTime = 0;
+		page.header.transportBeat = 0.0;
+		page.header.transportTempo = 120.0;
 		std::atomic_ref<std::uint32_t>(page.header.magic).store(kSharedRegistryMagic, std::memory_order_release);
 	}
 
@@ -313,8 +423,8 @@ public:
 		: type_(type)
 	{
 		if (type_ == SignalType::Master) { gRegistry.beginMasterSession(); }
-		slotIndex_ = gRegistry.acquireSlot();
 		id_ = gRegistry.acquireID(type_);
+		slotIndex_ = gRegistry.acquireSlot(id_, type_);
 		activeSpanIndices_.fill(-1);
 		pendingSustainRelease_.fill(false);
 		sustainPedals_.fill(false);
@@ -370,6 +480,7 @@ public:
 	void publishMIDI(std::uint8_t status, std::uint8_t data1, std::uint8_t data2,
 		std::uint64_t eventCount, double eventBeat) noexcept
 	{
+		transportBeat_ = std::max(transportBeat_, eventBeat);
 		const std::uint8_t message = status & 0xF0U;
 		const std::uint8_t channel = status & 0x0FU;
 		const std::size_t noteKey = static_cast<std::size_t>(channel) * kMIDINoteCount + data1;

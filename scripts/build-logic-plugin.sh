@@ -4,7 +4,7 @@ set -euo pipefail
 task_root="$(cd "$(dirname "$0")/.." && pwd)"
 sdk_root="$task_root/work/AudioUnitSDK"
 sdk_build="$task_root/work/AUSDKBuild/Build/Products/Release/libAudioUnitSDK.a"
-component_path="$task_root/build/Visualizer Studio.component"
+component_path="$task_root/build/Visualizer.component"
 signing_identity="${VISUALIZER_CODESIGN_IDENTITY:-}"
 
 if [[ -z "$signing_identity" ]]; then
