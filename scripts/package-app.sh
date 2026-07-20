@@ -2,7 +2,7 @@
 set -euo pipefail
 
 task_root="$(cd "$(dirname "$0")/.." && pwd)"
-app_path="$task_root/build/Visualizer Studio.app"
+app_path="$task_root/build/Visualizer.app"
 visualizer_signing_identity="${VISUALIZER_CODESIGN_IDENTITY:-}"
 
 if [[ -z "$visualizer_signing_identity" ]]; then

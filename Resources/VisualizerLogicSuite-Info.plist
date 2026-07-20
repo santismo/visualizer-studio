@@ -11,13 +11,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Visualizer Studio</string>
+    <string>Visualizer</string>
     <key>CFBundlePackageType</key>
     <string>BNDL</string>
     <key>CFBundleShortVersionString</key>
-	<string>1.1.3</string>
+	<string>2.0.0</string>
     <key>CFBundleVersion</key>
-	<string>23</string>
+	<string>200</string>
     <key>AudioComponents</key>
     <array>
         <dict>
@@ -38,7 +38,7 @@
             <key>type</key>
             <string>aufx</string>
             <key>version</key>
-			<integer>655619</integer>
+			<integer>131072</integer>
         </dict>
         <dict>
             <key>description</key>
@@ -58,7 +58,7 @@
             <key>type</key>
             <string>aumi</string>
             <key>version</key>
-			<integer>655619</integer>
+			<integer>131072</integer>
         </dict>
         <dict>
             <key>description</key>
@@ -68,7 +68,7 @@
             <key>manufacturer</key>
             <string>VIZR</string>
             <key>name</key>
-            <string>VIZR: Visualizer Studio</string>
+            <string>VIZR: Visualizer</string>
             <key>sandboxSafe</key>
             <true/>
             <key>subtype</key>
@@ -78,7 +78,7 @@
             <key>type</key>
             <string>aufx</string>
             <key>version</key>
-			<integer>655619</integer>
+			<integer>131072</integer>
         </dict>
     </array>
 </dict>
