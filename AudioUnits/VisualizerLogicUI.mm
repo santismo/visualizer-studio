@@ -1,5 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <AudioToolbox/AUCocoaUIView.h>
+#import <AudioUnit/AudioUnit.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include "LogicSourceRegistry.h"
 
@@ -11,6 +13,8 @@
 #include <vector>
 
 namespace {
+
+constexpr AudioUnitPropertyID kVIZRUserLabelProperty = 7002;
 
 constexpr std::size_t kSpectrumBins = 64;
 constexpr std::size_t kSpectrogramRows = 56;
@@ -257,6 +261,129 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 @end
 @implementation VIZRVisualizerSourceListButton @end
 
+@interface VIZRSourceNameView : NSView
+@property(nonatomic) AudioUnit audioUnit;
+@property(nonatomic, strong) NSTextField* nameField;
+@property(nonatomic, strong) NSTextField* statusLabel;
+@end
+
+@implementation VIZRSourceNameView
+- (instancetype)initWithFrame:(NSRect)frame audioUnit:(AudioUnit)audioUnit
+{
+	self = [super initWithFrame:frame];
+	if (self == nil) { return nil; }
+	_audioUnit = audioUnit;
+	self.wantsLayer = YES;
+	self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+	self.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.045 alpha:1.0].CGColor;
+
+	_statusLabel = [NSTextField labelWithString:@"Tap name shown in Visualizer (blank uses Logic’s track name)"];
+	_statusLabel.font = VIZRFont(10.0, NSFontWeightRegular);
+	_statusLabel.textColor = [NSColor colorWithWhite:0.66 alpha:1.0];
+	_statusLabel.frame = NSMakeRect(12, NSHeight(frame) - 24, NSWidth(frame) - 24, 14);
+	_statusLabel.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+	[self addSubview:_statusLabel];
+
+	_nameField = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 12, NSWidth(frame) - 110, 28)];
+	_nameField.placeholderString = @"Type a name for this tap";
+	_nameField.font = VIZRFont(12.0, NSFontWeightMedium);
+	_nameField.target = self;
+	_nameField.action = @selector(applyName:);
+	_nameField.autoresizingMask = NSViewWidthSizable;
+	[self addSubview:_nameField];
+
+	NSButton* apply = [[NSButton alloc] initWithFrame:NSMakeRect(NSWidth(frame) - 90, 12, 78, 28)];
+	apply.title = @"Apply";
+	apply.bezelStyle = NSBezelStyleTexturedSquare;
+	apply.font = VIZRFont(11.0, NSFontWeightSemibold);
+	apply.contentTintColor = [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0];
+	apply.target = self;
+	apply.action = @selector(applyName:);
+	apply.autoresizingMask = NSViewMinXMargin;
+	[self addSubview:apply];
+
+	CFStringRef current = nullptr;
+	UInt32 size = sizeof(current);
+	if (AudioUnitGetProperty(audioUnit, kVIZRUserLabelProperty, kAudioUnitScope_Global, 0, &current, &size) == noErr && current != nullptr) {
+		_nameField.stringValue = (__bridge_transfer NSString*)current;
+	}
+	return self;
+}
+
+- (NSSize)intrinsicContentSize { return NSMakeSize(420.0, 64.0); }
+
+- (void)applyName:(id)sender
+{
+	NSString* trimmed = [self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+	self.nameField.stringValue = trimmed;
+	CFStringRef value = (__bridge CFStringRef)trimmed;
+	const OSStatus result = AudioUnitSetProperty(self.audioUnit, kVIZRUserLabelProperty,
+		kAudioUnitScope_Global, 0, &value, sizeof(value));
+	self.statusLabel.stringValue = result == noErr
+		? (trimmed.length == 0 ? @"Using Logic’s track name in Visualizer." : @"Tap name updated in Visualizer.")
+		: @"The host did not accept the tap name.";
+}
+@end
+
+@interface VIZRSourceNameViewFactory : NSObject <AUCocoaUIBase>
+@end
+@implementation VIZRSourceNameViewFactory
+- (unsigned)interfaceVersion { return 0; }
+- (NSView*)uiViewForAudioUnit:(AudioUnit)audioUnit withSize:(NSSize)preferredSize
+{
+	// Logic can pass the last Studio editor size as this hint when it swaps among
+	// the three components. A tap only needs its name row, so never inherit that
+	// unrelated large window size.
+	(void)preferredSize;
+	return [[VIZRSourceNameView alloc] initWithFrame:NSMakeRect(0, 0, 420.0, 64.0) audioUnit:audioUnit];
+}
+- (NSString*)description { return @"Visualizer Tap Name"; }
+@end
+
+@protocol VIZRVisualizerResizeTarget <NSObject>
+- (void)requestEditorSize:(NSSize)size;
+@end
+
+@interface VIZRVisualizerResizeHandle : NSView
+@property(nonatomic) NSPoint initialScreenPoint;
+@property(nonatomic) NSSize initialViewSize;
+@property(nonatomic, weak) id<VIZRVisualizerResizeTarget> resizeTarget;
+@end
+
+@implementation VIZRVisualizerResizeHandle
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return YES; }
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.resizeLeftRightCursor]; }
+- (void)drawRect:(NSRect)dirtyRect
+{
+	(void)dirtyRect;
+	[[NSColor colorWithWhite:0.54 alpha:0.72] setStroke];
+	for (CGFloat inset = 4.0; inset <= 12.0; inset += 4.0) {
+		NSBezierPath* line = [NSBezierPath bezierPath];
+		[line moveToPoint:NSMakePoint(NSWidth(self.bounds) - inset, 2.0)];
+		[line lineToPoint:NSMakePoint(NSWidth(self.bounds) - 2.0, inset)];
+		line.lineWidth = 1.0;
+		[line stroke];
+	}
+}
+- (void)mouseDown:(NSEvent*)event
+{
+	self.initialScreenPoint = event.locationInWindow;
+	self.initialScreenPoint = [self.window convertPointToScreen:self.initialScreenPoint];
+	self.initialViewSize = self.resizeTarget == nil ? NSZeroSize : [(NSView*)self.resizeTarget frame].size;
+}
+- (void)mouseDragged:(NSEvent*)event
+{
+	NSWindow* window = self.window;
+	if (window == nil || self.resizeTarget == nil) { return; }
+	NSPoint current = [window convertPointToScreen:event.locationInWindow];
+	const CGFloat widthDelta = current.x - self.initialScreenPoint.x;
+	const CGFloat heightDelta = self.initialScreenPoint.y - current.y;
+	const CGFloat newWidth = std::clamp(self.initialViewSize.width + widthDelta, 820.0, 2560.0);
+	const CGFloat newHeight = std::clamp(self.initialViewSize.height + heightDelta, 620.0, 1800.0);
+	[self.resizeTarget requestEditorSize:NSMakeSize(newWidth, newHeight)];
+}
+@end
+
 @interface VIZRVisualizerSourceSettings : NSObject
 @property(nonatomic) CGFloat widthScale;
 @property(nonatomic) CGFloat heightScale;
@@ -324,7 +451,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 }
 @end
 
-@interface VIZRVisualizerView : NSView {
+@interface VIZRVisualizerView : NSView <VIZRVisualizerResizeTarget> {
 	std::vector<SourceSnapshot> _cachedSources;
 }
 @property(nonatomic) AudioUnit audioUnit;
@@ -363,7 +490,9 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 @property(nonatomic, strong) NSColorWell* secondaryColorWell;
 @property(nonatomic, strong) NSButton* visibilityButton;
 @property(nonatomic, strong) NSButton* resetTransformButton;
+@property(nonatomic, strong) NSButton* refreshSourcesButton;
 @property(nonatomic, strong) NSButton* transformSnapButton;
+@property(nonatomic, strong) VIZRVisualizerResizeHandle* resizeHandle;
 @property(nonatomic, strong) NSBox* inspectorPanel;
 @property(nonatomic, strong) NSScrollView* sourceListScroll;
 @property(nonatomic, strong) NSView* sourceListContent;
@@ -391,6 +520,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 @property(nonatomic, strong) NSMutableDictionary<NSNumber*, VIZRVisualizerSpectrogramBuffer*>* spectrograms;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber*, VIZRVisualizerSourceSettings*>* sourceSettings;
 @property(nonatomic, strong) NSMutableArray<NSNumber*>* trackMenuIDs;
+@property(nonatomic) NSUInteger registryMaintenanceTick;
 @property(nonatomic) std::uint64_t selectedSourceID;
 // This records a deliberate clear separately from the startup value of zero.
 // Otherwise the live source-list rebuild would select the first source again.
@@ -442,7 +572,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_trackMenuIDs = [NSMutableArray array];
 	self.wantsLayer = YES;
 	self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-	self.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.12 alpha:1.0].CGColor;
+	self.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.055 alpha:1.0].CGColor;
 	// This is a live scope, not a static layer: updates arrive from the display
 	// timer and from inspector controls, so the layer must honour setNeedsDisplay.
 	self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
@@ -513,8 +643,8 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_inspectorPanel.title = @"TRACK SETTINGS";
 	_inspectorPanel.titlePosition = NSAtTop;
 	_inspectorPanel.boxType = NSBoxCustom;
-	_inspectorPanel.borderColor = [NSColor colorWithCalibratedWhite:0.34 alpha:0.85];
-	_inspectorPanel.fillColor = [NSColor colorWithCalibratedWhite:0.16 alpha:0.98];
+	_inspectorPanel.borderColor = [NSColor colorWithCalibratedWhite:0.24 alpha:0.90];
+	_inspectorPanel.fillColor = [NSColor colorWithCalibratedWhite:0.082 alpha:0.99];
 	_inspectorPanel.cornerRadius = 4.0;
 	[self addSubview:_inspectorPanel];
 	_selectedSourceLabel = [NSTextField labelWithString:@"Select a preview"];
@@ -578,6 +708,15 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_resetTransformButton.target = self;
 	_resetTransformButton.action = @selector(resetTransform:);
 	[_inspectorPanel addSubview:_resetTransformButton];
+	_refreshSourcesButton = [[NSButton alloc] initWithFrame:NSZeroRect];
+	_refreshSourcesButton.title = @"Refresh taps";
+	_refreshSourcesButton.toolTip = @"Re-scan live Audio and MIDI taps and remove records from closed host processes";
+	_refreshSourcesButton.bezelStyle = NSBezelStyleTexturedSquare;
+	_refreshSourcesButton.font = VIZRFont(10.0, NSFontWeightMedium);
+	_refreshSourcesButton.contentTintColor = [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0];
+	_refreshSourcesButton.target = self;
+	_refreshSourcesButton.action = @selector(refreshAvailableSources:);
+	[_inspectorPanel addSubview:_refreshSourcesButton];
 	_transformSnapButton = [NSButton checkboxWithTitle:@"Snap: 24 px / 15°" target:self action:@selector(changeTransformSnap:)];
 	_transformSnapButton.font = VIZRFont(10.0, NSFontWeightMedium);
 	_transformSnapButton.contentTintColor = [NSColor colorWithCalibratedRed:0.20 green:0.47 blue:0.91 alpha:1.0];
@@ -589,6 +728,10 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_sourceListScroll.borderType = NSNoBorder;
 	_sourceListScroll.documentView = _sourceListContent;
 	[_inspectorPanel addSubview:_sourceListScroll];
+	_resizeHandle = [[VIZRVisualizerResizeHandle alloc] initWithFrame:NSZeroRect];
+	_resizeHandle.resizeTarget = self;
+	_resizeHandle.toolTip = @"Drag to resize Visualizer";
+	[self addSubview:_resizeHandle];
 	_trackMenu.hidden = YES;
 	_layoutMenu.hidden = YES;
 	_randomButton.hidden = YES;
@@ -620,6 +763,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_midiHueSpreadLabel.hidden = YES;
 	_midiVelocityColorSlider.hidden = YES;
 	_midiVelocityColorLabel.hidden = YES;
+	visualizer::logic::gRegistry.refreshAvailableSources();
 	__weak VIZRVisualizerView* weakSelf = self;
 	_refreshTimer = [NSTimer timerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer* _) { [weakSelf refreshSourcesAndDisplay]; }];
 	[[NSRunLoop mainRunLoop] addTimer:_refreshTimer forMode:NSRunLoopCommonModes];
@@ -628,6 +772,45 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 }
 
 - (void)dealloc { [_refreshTimer invalidate]; }
+
+- (void)viewDidMoveToWindow
+{
+	[super viewDidMoveToWindow];
+	if (self.window == nil) { return; }
+	// Logic's AUv2 wrapper does not always infer resizability from an embedded
+	// Cocoa view. Advertise it only after the host has attached the editor, so
+	// constructing the view cannot interfere with window creation.
+	self.window.styleMask |= NSWindowStyleMaskResizable;
+	self.window.contentMinSize = NSMakeSize(820.0, 620.0);
+	self.window.contentMaxSize = NSMakeSize(2560.0, 1800.0);
+}
+
+- (void)requestEditorSize:(NSSize)requestedSize
+{
+	const NSSize size = NSMakeSize(std::clamp(requestedSize.width, 820.0, 2560.0),
+		std::clamp(requestedSize.height, 620.0, 1800.0));
+	[CATransaction begin];
+	[CATransaction setValue:(id)kCFBooleanTrue forKey:kCATransactionDisableActions];
+	// AUv2 hosts observe their Cocoa view hierarchy, not direct NSWindow frame
+	// mutations. This is the same contract used by resizable JUCE AU editors:
+	// resize the host container and the custom view together during the gesture.
+	if (NSView* hostContainer = self.superview) {
+		NSRect hostFrame = hostContainer.frame;
+		hostFrame.size = size;
+		[hostContainer setFrame:hostFrame];
+	}
+	NSRect editorFrame = self.frame;
+	editorFrame.size = size;
+	[self setFrame:editorFrame];
+	// Some Logic versions keep the AU wrapper at its old content size after the
+	// child hierarchy changes. During this explicit user gesture it is safe to
+	// resize the plug-in window itself as the final host-facing fallback.
+	if (self.window != nil) { [self.window setContentSize:size]; }
+	[CATransaction commit];
+	[self setNeedsLayout:YES];
+	[self layoutSubtreeIfNeeded];
+	[self setNeedsDisplay:YES];
+}
 
 - (void)layout
 {
@@ -688,8 +871,11 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	_midiHueSpreadSlider.frame = _trailSpacingSlider.frame;
 	_midiVelocityColorLabel.frame = _trailFadeLabel.frame;
 	_midiVelocityColorSlider.frame = _trailFadeSlider.frame;
-	_resetTransformButton.frame = NSMakeRect(inset, 112.0, panelInnerWidth, 26.0);
+	const CGFloat utilityWidth = (panelInnerWidth - 6.0) * 0.5;
+	_resetTransformButton.frame = NSMakeRect(inset, 112.0, utilityWidth, 26.0);
+	_refreshSourcesButton.frame = NSMakeRect(inset + utilityWidth + 6.0, 112.0, utilityWidth, 26.0);
 	_sourceListScroll.frame = NSMakeRect(inset, 14.0, panelInnerWidth, 88.0);
+	_resizeHandle.frame = NSMakeRect(width - 19.0, 1.0, 18.0, 18.0);
 }
 
 - (void)setFrameSize:(NSSize)newSize
@@ -961,6 +1147,10 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 
 - (void)refreshSourcesAndDisplay
 {
+	if (++self.registryMaintenanceTick >= 120) {
+		self.registryMaintenanceTick = 0;
+		visualizer::logic::gRegistry.refreshAvailableSources();
+	}
 	// Read the audio-thread registry once per display frame. Reusing this
 	// immutable copy throughout the frame prevents UI reads from starving the
 	// real-time publisher while it captures waveform/MIDI data.
@@ -1008,6 +1198,19 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	}
 	[self refreshTrackMenuWithSources:_cachedSources];
 	[self setNeedsDisplay:YES];
+}
+
+- (void)refreshAvailableSources:(id)sender
+{
+	(void)sender;
+	visualizer::logic::gRegistry.refreshAvailableSources();
+	for (VIZRVisualizerSourceSettings* settings in self.sourceSettings.allValues) {
+		settings.hasMIDIClockAnchor = NO;
+		settings.midiFallbackUntil = 0.0;
+		settings.observedMIDIEventCount = 0;
+	}
+	_cachedSources.clear();
+	[self refreshSourcesAndDisplay];
 }
 
 - (void)selectTrack:(id)sender
@@ -1432,7 +1635,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 - (void)drawRect:(NSRect)dirtyRect
 {
 	const NSRect bounds = self.bounds;
-	[[NSColor colorWithCalibratedWhite:0.12 alpha:1.0] setFill];
+	[[NSColor colorWithCalibratedWhite:0.055 alpha:1.0] setFill];
 	NSRectFill(bounds);
 	const auto& allSources = _cachedSources;
 	const auto sources = [self visibleSources];
@@ -1442,7 +1645,7 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 	const NSRect available = [self previewAvailableRect];
 	const NSRect canvas = VIZRFittedCanvas(available, self.canvasMenu.indexOfSelectedItem);
 	NSBezierPath* canvasPath = VIZRCanvasPath(canvas, self.canvasMenu.indexOfSelectedItem);
-	[[NSColor colorWithCalibratedWhite:0.018 alpha:1.0] setFill];
+	[[NSColor colorWithCalibratedWhite:0.008 alpha:1.0] setFill];
 	[canvasPath fill];
 	[[VIZRColor(0, self.hueSlider.doubleValue, palette, 0.36) colorWithAlphaComponent:0.36] setStroke];
 	canvasPath.lineWidth = 1.2;
@@ -1834,7 +2037,8 @@ std::vector<const visualizer::logic::MIDINoteSpan*> VIZRVisibleMIDISpans(const S
 {
 	const CGFloat requestedWidth = preferredSize.width > 0.0 ? preferredSize.width : 1200.0;
 	const CGFloat requestedHeight = preferredSize.height > 0.0 ? preferredSize.height : 920.0;
-	const NSSize size = NSMakeSize(std::max<CGFloat>(requestedWidth, 820.0), std::max<CGFloat>(requestedHeight, 620.0));
+	const NSSize size = NSMakeSize(std::clamp(requestedWidth, 820.0, 2560.0),
+		std::clamp(requestedHeight, 620.0, 1800.0));
 	return [[VIZRVisualizerView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height) audioUnit:audioUnit];
 }
 - (NSString*)description { return @"Visualizer View"; }

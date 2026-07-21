@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -56,6 +57,7 @@ struct MIDINoteSpan {
 
 struct SourceSnapshot {
 	std::uint64_t id{};
+	std::int32_t ownerPID{};
 	float peak{};
 	float rms{};
 	std::uint32_t channels{};
@@ -96,6 +98,7 @@ struct alignas(8) SourceSlot {
 	std::uint32_t sequence{};
 	std::uint32_t writeInProgress{};
 	std::uint32_t active{};
+	std::int32_t ownerPID{};
 	std::uint64_t id{};
 	float peak{};
 	float rms{};
@@ -131,6 +134,8 @@ struct alignas(8) SharedRegistryHeader {
 	std::uint64_t activeSession{ 1 };
 	std::uint32_t transportWriteInProgress{};
 	std::uint32_t transportPlaying{};
+	std::int32_t transportOwnerPID{};
+	std::uint32_t transportReserved{};
 	std::uint64_t transportGeneration{ 1 };
 	std::uint64_t transportHostTime{};
 	double transportBeat{};
@@ -144,20 +149,45 @@ struct alignas(8) SharedRegistryPage {
 
 // The current release uses its own transport page so taps from older builds
 // cannot appear in the current Visualizer source list (or vice versa).
-constexpr char kSharedRegistryPathFormat[] = "/tmp/vizr-logic-%u-v8.bin";
+constexpr char kSharedRegistryPathFormat[] = "/tmp/vizr-logic-%u-v12.bin";
 constexpr std::uint32_t kSharedRegistryMagic = 0x565A5352; // VZSR
-constexpr std::uint32_t kSharedRegistryVersion = 8;
+constexpr std::uint32_t kSharedRegistryVersion = 12;
+constexpr double kTransportFreshnessSeconds = 0.75;
+
+inline bool VIZRProcessIsAlive(std::int32_t processID) noexcept
+{
+	if (processID <= 0) { return false; }
+	if (kill(static_cast<pid_t>(processID), 0) == 0) { return true; }
+	return errno == EPERM;
+}
 
 inline bool VIZRTryLockSlot(SourceSlot& slot) noexcept
 {
 	std::atomic_ref<std::uint32_t> lock(slot.writeInProgress);
 	std::uint32_t expected = 0;
-	return lock.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed);
+	// Store the owning PID directly in the lock word. A boolean lock cannot be
+	// recovered safely after Logic terminates a hosting service while it is held.
+	const auto ownerToken = static_cast<std::uint32_t>(getpid());
+	return lock.compare_exchange_strong(expected, ownerToken, std::memory_order_acquire, std::memory_order_relaxed);
 }
 
 inline void VIZRUnlockSlot(SourceSlot& slot) noexcept
 {
 	std::atomic_ref<std::uint32_t>(slot.writeInProgress).store(0, std::memory_order_release);
+}
+
+// A host or validator can be terminated while it owns a mapped slot lock. Only
+// initialization/session maintenance calls this recovery helper; audio callbacks
+// continue to use the single non-blocking try-lock above.
+inline bool VIZRTryLockOrRecoverDeadSlot(SourceSlot& slot) noexcept
+{
+	if (VIZRTryLockSlot(slot)) { return true; }
+	std::atomic_ref<std::uint32_t> lock(slot.writeInProgress);
+	const auto lockOwner = lock.load(std::memory_order_acquire);
+	if (lockOwner > 0 && VIZRProcessIsAlive(static_cast<std::int32_t>(lockOwner))) { return false; }
+	std::uint32_t expected = lockOwner;
+	if (!lock.compare_exchange_strong(expected, 0, std::memory_order_acq_rel, std::memory_order_relaxed)) { return false; }
+	return VIZRTryLockSlot(slot);
 }
 
 inline std::atomic_ref<std::uint32_t> VIZRSlotSequence(SourceSlot& slot) noexcept
@@ -183,10 +213,11 @@ public:
 		for (std::uint32_t offset = 0; offset < kMaxSources; ++offset) {
 			const std::uint32_t index = (start + offset) % kMaxSources;
 			auto& candidate = page_->slots[index];
-			if (!VIZRTryLockSlot(candidate)) { continue; }
+			if (!VIZRTryLockOrRecoverDeadSlot(candidate)) { continue; }
 			if (candidate.active == 0) {
 				VIZRSlotSequence(candidate).fetch_add(1, std::memory_order_release);
 				candidate.active = 1;
+				candidate.ownerPID = static_cast<std::int32_t>(getpid());
 				candidate.id = id;
 				candidate.type = static_cast<std::uint32_t>(type);
 				candidate.session = activeSession();
@@ -210,21 +241,56 @@ public:
 
 	std::uint64_t beginMasterSession()
 	{
-		std::atomic_ref<std::uint64_t> activeSession(page_->header.activeSession);
-		const std::uint64_t newSession = activeSession.fetch_add(1, std::memory_order_acq_rel) + 1;
-		// MIDI sources may already be open when Studio is inserted or reopened.
-		// Adopt those live slots immediately instead of hiding them until Logic
-		// happens to render another audio source.
+		// Constructing a Master is not proof that it is the user's live Studio.
+		// Logic's scanner, auval, and thumbnail services instantiate the same AU;
+		// changing the shared session here used to hide or freeze an already-running
+		// project. Live sources are now identified by their instance ID and owner PID.
+		return activeSession();
+	}
+
+	// Re-adopt every live tap and discard records whose hosting process is gone.
+	// This is safe to call from Studio's Refresh button after an older project has
+	// removed/reinserted plug-ins or after Logic has restarted a hosting service.
+	std::uint64_t refreshAvailableSources()
+	{
+		// Keep every source owned by a live host process. Refresh must never advance
+		// a global epoch or clear a healthy clock: validation and preview hosts share
+		// this map with the open Logic project.
 		for (auto& slot : page_->slots) {
-			if (!VIZRTryLockSlot(slot)) { continue; }
-			if (slot.active == 1 && slot.id != 0 && slot.type != static_cast<std::uint32_t>(SignalType::Master)) {
+			if (!VIZRTryLockOrRecoverDeadSlot(slot)) { continue; }
+			const bool live = slot.active == 1 && slot.id != 0 && VIZRProcessIsAlive(slot.ownerPID);
+			if (slot.active == 1 && !live) {
 				VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
-				slot.session = newSession;
+				slot.active = 0;
+				slot.ownerPID = 0;
+				slot.id = 0;
 				VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
 			}
 			VIZRUnlockSlot(slot);
 		}
-		return newSession;
+		const auto clockOwner = std::atomic_ref<std::int32_t>(page_->header.transportOwnerPID)
+			.load(std::memory_order_acquire);
+		if (clockOwner > 0 && !VIZRProcessIsAlive(clockOwner)) { resetTransportClock(); }
+		return activeSession();
+	}
+
+	void resetTransportClock() noexcept
+	{
+		std::atomic_ref<std::uint32_t> lock(page_->header.transportWriteInProgress);
+		std::uint32_t expected = 0;
+		const auto ownerToken = static_cast<std::uint32_t>(getpid());
+		if (!lock.compare_exchange_strong(expected, ownerToken, std::memory_order_acquire, std::memory_order_relaxed)) {
+			const auto lockOwner = expected;
+			if (lockOwner > 0 && VIZRProcessIsAlive(static_cast<std::int32_t>(lockOwner))) { return; }
+			if (!lock.compare_exchange_strong(expected, ownerToken, std::memory_order_acquire, std::memory_order_relaxed)) { return; }
+		}
+		page_->header.transportPlaying = 0;
+		page_->header.transportOwnerPID = 0;
+		++page_->header.transportGeneration;
+		page_->header.transportHostTime = 0;
+		page_->header.transportBeat = 0.0;
+		page_->header.transportTempo = 120.0;
+		lock.store(0, std::memory_order_release);
 	}
 
 	std::uint64_t activeSession() const
@@ -237,7 +303,8 @@ public:
 	{
 		std::atomic_ref<std::uint32_t> lock(page_->header.transportWriteInProgress);
 		std::uint32_t expected = 0;
-		if (!lock.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) { return; }
+		const auto ownerToken = static_cast<std::uint32_t>(getpid());
+		if (!lock.compare_exchange_strong(expected, ownerToken, std::memory_order_acquire, std::memory_order_relaxed)) { return; }
 		if (discontinuity) { ++page_->header.transportGeneration; }
 		// The piano roll needs a continuous visual timeline, not Logic's song beat.
 		// Song beat can jump backwards on Play, loop, seek, or cycle boundaries while
@@ -245,7 +312,10 @@ public:
 		// shared visual beat from its previous monotonic host-time anchor instead, so
 		// every tap and Studio always timestamps against the same non-jumping clock.
 		double visualBeat = beat;
-		if (page_->header.transportHostTime != 0 && hostTime >= page_->header.transportHostTime) {
+		const auto publisherPID = static_cast<std::int32_t>(getpid());
+		if (!discontinuity && page_->header.transportOwnerPID == publisherPID &&
+			page_->header.transportHostTime != 0 && hostTime >= page_->header.transportHostTime &&
+			page_->header.transportPlaying == 1) {
 			const double oldTempo = page_->header.transportTempo > 1.0 ? page_->header.transportTempo : 120.0;
 			visualBeat = page_->header.transportBeat +
 				static_cast<double>(hostTime - page_->header.transportHostTime) * hostTicksToSeconds * oldTempo / 60.0;
@@ -254,6 +324,7 @@ public:
 		page_->header.transportHostTime = hostTime;
 		page_->header.transportTempo = tempo > 1.0 ? tempo : 120.0;
 		page_->header.transportPlaying = playing ? 1U : 0U;
+		page_->header.transportOwnerPID = publisherPID;
 		lock.store(0, std::memory_order_release);
 	}
 
@@ -263,15 +334,24 @@ public:
 		auto& mutableHeader = const_cast<SharedRegistryHeader&>(page_->header);
 		std::atomic_ref<std::uint32_t> lock(mutableHeader.transportWriteInProgress);
 		std::uint32_t expected = 0;
-		if (!lock.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) { return result; }
+		const auto ownerToken = static_cast<std::uint32_t>(getpid());
+		if (!lock.compare_exchange_strong(expected, ownerToken, std::memory_order_acquire, std::memory_order_relaxed)) { return result; }
 		result.beat = mutableHeader.transportBeat;
 		result.tempo = mutableHeader.transportTempo > 1.0 ? mutableHeader.transportTempo : 120.0;
 		result.playing = mutableHeader.transportPlaying == 1;
 		result.hostTime = mutableHeader.transportHostTime;
 		result.generation = mutableHeader.transportGeneration;
+		const std::int32_t ownerPID = mutableHeader.transportOwnerPID;
 		lock.store(0, std::memory_order_release);
-		result.valid = result.hostTime != 0 && now >= result.hostTime;
-		if (result.valid) {
+		// Do not issue a process-liveness syscall here: MIDI/render callbacks also
+		// read this clock and must remain real-time safe. Studio/session refresh owns
+		// stale-process cleanup; a nonzero publisher is sufficient on this hot path.
+		const double age = result.hostTime != 0 && now >= result.hostTime
+			? static_cast<double>(now - result.hostTime) * hostTicksToSeconds
+			: kTransportFreshnessSeconds + 1.0;
+		result.valid = result.hostTime != 0 && now >= result.hostTime && ownerPID > 0
+			&& age <= kTransportFreshnessSeconds;
+		if (result.valid && result.playing) {
 			result.beat += static_cast<double>(now - result.hostTime) * hostTicksToSeconds * result.tempo / 60.0;
 		}
 		return result;
@@ -284,7 +364,6 @@ public:
 	{
 		std::vector<SourceSnapshot> results;
 		results.reserve(kMaxSources);
-		const std::uint64_t activeSession = this->activeSession();
 		for (const auto& readOnlySlot : page_->slots) {
 			auto& slot = const_cast<SourceSlot&>(readOnlySlot);
 			// UI reads take this short lock only once per display frame. A source
@@ -303,6 +382,7 @@ public:
 			SourceSnapshot snapshot;
 			snapshot.active = slot.active == 1;
 			snapshot.id = slot.id;
+			snapshot.ownerPID = slot.ownerPID;
 			snapshot.peak = slot.peak;
 			snapshot.rms = slot.rms;
 			snapshot.channels = slot.channels;
@@ -326,12 +406,7 @@ public:
 			snapshot.midiEventCount = slot.midiEventCount;
 			const auto after = VIZRSlotSequence(slot).load(std::memory_order_acquire);
 			VIZRUnlockSlot(slot);
-			// Source taps remain valid across a Studio UI/master reinsertion. A source
-			// that is MIDI-only may receive no render callback with which to adopt the
-			// new session, so filtering it here would make it disappear until an audio
-			// plug-in happened to wake the graph. Master instances remain session-bound.
-			const bool sessionMatches = snapshot.type != static_cast<std::uint32_t>(SignalType::Master) || snapshot.session == activeSession;
-			if (before == after && snapshot.active && snapshot.id != 0 && sessionMatches) { results.push_back(snapshot); }
+			if (before == after && snapshot.active && snapshot.id != 0) { results.push_back(snapshot); }
 		}
 		return results;
 	}
@@ -353,6 +428,8 @@ private:
 		page.header.activeSession = 1;
 		page.header.transportWriteInProgress = 0;
 		page.header.transportPlaying = 0;
+		page.header.transportOwnerPID = 0;
+		page.header.transportReserved = 0;
 		page.header.transportGeneration = 1;
 		page.header.transportHostTime = 0;
 		page.header.transportBeat = 0.0;
@@ -435,10 +512,19 @@ public:
 	~SourceWriter()
 	{
 		auto& slot = gRegistry.slot(slotIndex_);
-		if (!VIZRTryLockSlot(slot)) { return; }
+		bool locked = false;
+		// Destruction is not an audio callback. Briefly retry so a simultaneous UI
+		// snapshot cannot leave a same-process ghost tap behind after removal.
+		for (std::uint32_t attempt = 0; attempt < 512 && !locked; ++attempt) {
+			locked = VIZRTryLockSlot(slot);
+			if (!locked) { std::this_thread::yield(); }
+		}
+		if (!locked) { return; }
 		if (slot.id != id_) { VIZRUnlockSlot(slot); return; }
 		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
 		slot.active = 0;
+		slot.ownerPID = 0;
+		slot.id = 0;
 		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
 		VIZRUnlockSlot(slot);
 	}
@@ -581,6 +667,7 @@ private:
 		if (!VIZRTryLockSlot(slot)) { return; }
 		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
 		slot.active = 1;
+		slot.ownerPID = static_cast<std::int32_t>(getpid());
 		slot.id = id_;
 		slot.peak = lastPeak_.load(std::memory_order_relaxed);
 		slot.rms = lastRMS_.load(std::memory_order_relaxed);
@@ -615,6 +702,7 @@ private:
 		if (!VIZRTryLockSlot(slot)) { return; }
 		VIZRSlotSequence(slot).fetch_add(1, std::memory_order_release);
 		slot.active = 1;
+		slot.ownerPID = static_cast<std::int32_t>(getpid());
 		slot.id = id_;
 		slot.type = static_cast<std::uint32_t>(type_);
 		slot.session = gRegistry.activeSession();

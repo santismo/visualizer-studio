@@ -15,9 +15,9 @@
     <key>CFBundlePackageType</key>
     <string>BNDL</string>
     <key>CFBundleShortVersionString</key>
-	<string>2.0.0</string>
+	<string>2.0.4</string>
     <key>CFBundleVersion</key>
-	<string>200</string>
+	<string>204</string>
     <key>AudioComponents</key>
     <array>
         <dict>
@@ -37,8 +37,8 @@
             <array><string>Effects</string><string>Metering</string><string>Visualizer</string></array>
             <key>type</key>
             <string>aufx</string>
-            <key>version</key>
-			<integer>131072</integer>
+			<key>version</key>
+			<integer>131076</integer>
         </dict>
         <dict>
             <key>description</key>
@@ -57,8 +57,8 @@
             <array><string>MIDI</string><string>Visualizer</string></array>
             <key>type</key>
             <string>aumi</string>
-            <key>version</key>
-			<integer>131072</integer>
+			<key>version</key>
+			<integer>131076</integer>
         </dict>
         <dict>
             <key>description</key>
@@ -77,8 +77,8 @@
             <array><string>Effects</string><string>Visualizer</string></array>
             <key>type</key>
             <string>aufx</string>
-            <key>version</key>
-			<integer>131072</integer>
+			<key>version</key>
+			<integer>131076</integer>
         </dict>
     </array>
 </dict>

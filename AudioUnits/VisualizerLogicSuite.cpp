@@ -30,6 +30,8 @@ constexpr std::array<AUChannelInfo, 8> kChannelLayouts{ {
 // Read-only diagnostic used by the automated host smoke test. Logic does not need
 // this property; the plugin UI reads the same registry directly.
 constexpr AudioUnitPropertyID kVIZRSourceCountProperty = 7001;
+constexpr AudioUnitPropertyID kVIZRUserLabelProperty = 7002;
+const CFStringRef kVIZRUserLabelStateKey = CFSTR("VIZRUserLabel");
 
 struct Level {
 	float peak{};
@@ -87,21 +89,80 @@ Level copyAndMeasure(const AudioBufferList& input, AudioBufferList& output)
 	return level;
 }
 
-void updateLabel(SourceWriter& telemetry, CFStringRef name)
+bool copyLabel(CFStringRef name, std::array<char, visualizer::logic::kLabelCapacity>& destination)
 {
-	if (name == nullptr) {
-		return;
-	}
-	std::array<char, visualizer::logic::kLabelCapacity> utf8{};
-	if (CFStringGetCString(name, utf8.data(), static_cast<CFIndex>(utf8.size()), kCFStringEncodingUTF8)) {
-		telemetry.setLabel(utf8.data());
-	}
+	destination.fill('\0');
+	return name != nullptr && CFStringGetCString(name, destination.data(),
+		static_cast<CFIndex>(destination.size()), kCFStringEncodingUTF8);
 }
 
 CFBundleRef suiteBundle()
 {
 	return CFBundleGetBundleWithIdentifier(CFSTR("com.vizr.visualizer.logic-suite"));
 }
+
+OSStatus writeCocoaViewInfo(void* data, CFStringRef className)
+{
+	auto* viewInfo = static_cast<AudioUnitCocoaViewInfo*>(data);
+	CFBundleRef bundle = suiteBundle();
+	if (bundle == nullptr) { return kAudioUnitErr_InvalidProperty; }
+	viewInfo->mCocoaAUViewBundleLocation = CFBundleCopyBundleURL(bundle);
+	viewInfo->mCocoaAUViewClass[0] = reinterpret_cast<CFStringRef>(CFRetain(className));
+	return noErr;
+}
+
+class SourceLabelState {
+public:
+	SourceLabelState(SourceWriter& telemetry, const char* defaultLabel)
+		: telemetry_(telemetry)
+	{
+		std::strncpy(fallback_.data(), defaultLabel, fallback_.size() - 1);
+		host_ = fallback_;
+	}
+
+	void setHost(CFStringRef name, bool isContext)
+	{
+		if (isContext) { hasContext_ = name != nullptr; }
+		if (!isContext && hasContext_) { return; }
+		if (!copyLabel(name, host_)) { host_ = fallback_; }
+		publishEffective();
+	}
+
+	void setUser(CFStringRef name)
+	{
+		copyLabel(name, user_);
+		publishEffective();
+	}
+
+	CFStringRef copyUserString() const
+	{
+		return CFStringCreateWithCString(kCFAllocatorDefault, user_.data(), kCFStringEncodingUTF8);
+	}
+
+	void saveTo(CFMutableDictionaryRef dictionary) const
+	{
+		if (user_.front() == '\0') { return; }
+		if (auto value = copyUserString()) {
+			CFDictionarySetValue(dictionary, kVIZRUserLabelStateKey, value);
+			CFRelease(value);
+		}
+	}
+
+	void restoreFrom(CFDictionaryRef dictionary)
+	{
+		const auto value = static_cast<CFStringRef>(CFDictionaryGetValue(dictionary, kVIZRUserLabelStateKey));
+		if (value != nullptr && CFGetTypeID(value) == CFStringGetTypeID()) { setUser(value); }
+	}
+
+private:
+	void publishEffective() { telemetry_.setLabel(user_.front() == '\0' ? host_.data() : user_.data()); }
+
+	SourceWriter& telemetry_;
+	std::array<char, visualizer::logic::kLabelCapacity> fallback_{};
+	std::array<char, visualizer::logic::kLabelCapacity> host_{};
+	std::array<char, visualizer::logic::kLabelCapacity> user_{};
+	bool hasContext_{};
+};
 
 } // namespace
 
@@ -125,27 +186,74 @@ public:
 		return noErr;
 	}
 
+	OSStatus GetPropertyInfo(AudioUnitPropertyID propertyID, AudioUnitScope scope, AudioUnitElement element,
+		UInt32& dataSize, bool& writable) override
+	{
+		if (scope == kAudioUnitScope_Global && element == 0 &&
+			(propertyID == kVIZRUserLabelProperty || propertyID == kAudioUnitProperty_CocoaUI)) {
+			dataSize = propertyID == kVIZRUserLabelProperty ? sizeof(CFStringRef) : sizeof(AudioUnitCocoaViewInfo);
+			writable = propertyID == kVIZRUserLabelProperty;
+			return noErr;
+		}
+		return AUEffectBase::GetPropertyInfo(propertyID, scope, element, dataSize, writable);
+	}
+
+	OSStatus GetProperty(AudioUnitPropertyID propertyID, AudioUnitScope scope, AudioUnitElement element, void* data) override
+	{
+		if (scope == kAudioUnitScope_Global && element == 0 && propertyID == kVIZRUserLabelProperty) {
+			*static_cast<CFStringRef*>(data) = labelState_.copyUserString();
+			return noErr;
+		}
+		if (scope == kAudioUnitScope_Global && element == 0 && propertyID == kAudioUnitProperty_CocoaUI) {
+			return writeCocoaViewInfo(data, CFSTR("VIZRSourceNameViewFactory"));
+		}
+		return AUEffectBase::GetProperty(propertyID, scope, element, data);
+	}
+
 	OSStatus SetProperty(AudioUnitPropertyID propertyID, AudioUnitScope scope, AudioUnitElement element,
 		const void* data, UInt32 dataSize) override
 	{
+		if (scope == kAudioUnitScope_Global && element == 0 && propertyID == kVIZRUserLabelProperty &&
+			data != nullptr && dataSize == sizeof(CFStringRef)) {
+			labelState_.setUser(*static_cast<CFStringRef const*>(data));
+			PropertyChanged(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0);
+			return noErr;
+		}
 		if (scope == kAudioUnitScope_Global && element == 0 && data != nullptr && dataSize == sizeof(CFStringRef) &&
 			(propertyID == kAudioUnitProperty_ContextName || propertyID == kAudioUnitProperty_NickName)) {
 			const auto name = *static_cast<CFStringRef const*>(data);
-			if (propertyID == kAudioUnitProperty_ContextName) {
-				hasContextName_ = name != nullptr;
-				updateLabel(telemetry_, name);
-			} else if (!hasContextName_) {
-				updateLabel(telemetry_, name);
-			}
+			labelState_.setHost(name, propertyID == kAudioUnitProperty_ContextName);
 			return noErr;
 		}
 		return AUEffectBase::SetProperty(propertyID, scope, element, data, dataSize);
 	}
 
+	OSStatus SaveState(CFPropertyListRef* outData) override
+	{
+		const auto result = AUEffectBase::SaveState(outData);
+		if (result == noErr && outData != nullptr && *outData != nullptr && CFGetTypeID(*outData) == CFDictionaryGetTypeID()) {
+			auto mutableState = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)*outData);
+			if (mutableState != nullptr) {
+				labelState_.saveTo(mutableState);
+				CFRelease(*outData);
+				*outData = mutableState;
+			}
+		}
+		return result;
+	}
+
+	OSStatus RestoreState(CFPropertyListRef state) override
+	{
+		const auto result = AUEffectBase::RestoreState(state);
+		if (result == noErr && state != nullptr && CFGetTypeID(state) == CFDictionaryGetTypeID())
+			labelState_.restoreFrom((CFDictionaryRef)state);
+		return result;
+	}
+
 private:
 	std::atomic<UInt64> framesRendered_{ 0 };
-	bool hasContextName_{ false };
 	SourceWriter telemetry_{ SignalType::Audio, "Audio Source" };
+	SourceLabelState labelState_{ telemetry_, "Audio Source" };
 };
 
 class VisualizerMIDISource final : public ausdk::AUBase {
@@ -173,26 +281,23 @@ public:
 		double tempo = currentTempo_.load(std::memory_order_relaxed);
 		const double sampleRate = sampleRate_.load(std::memory_order_relaxed);
 		const std::uint64_t now = mach_continuous_time();
-		auto studioClock = visualizer::logic::gRegistry.transportClock(now, hostTicksToSeconds_);
-		if (!studioClock.valid) {
-			const std::uint64_t anchor = beatAnchorHostTime_.load(std::memory_order_relaxed);
-			const double elapsed = now >= anchor ? static_cast<double>(now - anchor) * hostTicksToSeconds_ : 0.0;
-			const double initialVisualBeat = currentBeat_.load(std::memory_order_relaxed) + elapsed * tempo / 60.0;
-			// A MIDI-only graph may receive events before Logic renders either Studio
-			// or the silent MIDI output bus. Let that first event establish the shared
-			// timeline so all taps and the UI agree without an Audio Source wake-up.
-			visualizer::logic::gRegistry.publishTransportClock(initialVisualBeat, tempo, false, now,
-				hostTicksToSeconds_, false);
-			studioClock = visualizer::logic::gRegistry.transportClock(now, hostTicksToSeconds_);
-		}
+		// Audio Unit host beat/transport callbacks are render-context-only. Calling
+		// them from MIDIEvent can return CannotDoInCurrentContext in Logic and was
+		// the reason a MIDI-only Studio sometimes waited for an Audio Source tap.
+		// Read the fresh clock published by Studio's audio render instead; if that
+		// render is momentarily unavailable, timestamp the event from our last safe
+		// render anchor and let the UI's bounded MIDI fallback animate it.
+		const auto studioClock = visualizer::logic::gRegistry.transportClock(now, hostTicksToSeconds_);
 		double eventBeat = 0.0;
 		if (studioClock.valid) {
 			tempo = studioClock.tempo;
 			eventBeat = studioClock.beat;
+			telemetry_.publishMIDITransport(studioClock.beat, studioClock.tempo, studioClock.playing);
 		} else {
 			const std::uint64_t anchor = beatAnchorHostTime_.load(std::memory_order_relaxed);
 			const double elapsed = now >= anchor ? static_cast<double>(now - anchor) * hostTicksToSeconds_ : 0.0;
 			eventBeat = currentBeat_.load(std::memory_order_relaxed) + elapsed * tempo / 60.0;
+			telemetry_.publishMIDITransport(eventBeat, tempo, false);
 		}
 		eventBeat += static_cast<double>(offset) * tempo / (60.0 * std::max(sampleRate, 1.0));
 		telemetry_.publishMIDI(statusByte, firstDataByte, secondDataByte, eventNumber, eventBeat);
@@ -209,6 +314,11 @@ public:
 		UInt32& dataSize, bool& writable) override
 	{
 		if (scope == kAudioUnitScope_Global && element == 0) {
+			if (propertyID == kVIZRUserLabelProperty || propertyID == kAudioUnitProperty_CocoaUI) {
+				dataSize = propertyID == kVIZRUserLabelProperty ? sizeof(CFStringRef) : sizeof(AudioUnitCocoaViewInfo);
+				writable = propertyID == kVIZRUserLabelProperty;
+				return noErr;
+			}
 			if (propertyID == kAudioUnitProperty_MIDIOutputCallbackInfo) {
 				dataSize = sizeof(CFArrayRef); writable = false; return noErr;
 			}
@@ -221,6 +331,13 @@ public:
 
 	OSStatus GetProperty(AudioUnitPropertyID propertyID, AudioUnitScope scope, AudioUnitElement element, void* data) override
 	{
+		if (scope == kAudioUnitScope_Global && element == 0 && propertyID == kVIZRUserLabelProperty) {
+			*static_cast<CFStringRef*>(data) = labelState_.copyUserString();
+			return noErr;
+		}
+		if (scope == kAudioUnitScope_Global && element == 0 && propertyID == kAudioUnitProperty_CocoaUI) {
+			return writeCocoaViewInfo(data, CFSTR("VIZRSourceNameViewFactory"));
+		}
 		if (propertyID == kAudioUnitProperty_MIDIOutputCallbackInfo && scope == kAudioUnitScope_Global && element == 0) {
 			const void* values[] = { CFSTR("Visualizer MIDI Source Output") };
 			*static_cast<CFArrayRef*>(data) = CFArrayCreate(kCFAllocatorDefault, values, 1, &kCFTypeArrayCallBacks);
@@ -232,6 +349,12 @@ public:
 	OSStatus SetProperty(AudioUnitPropertyID propertyID, AudioUnitScope scope, AudioUnitElement element,
 		const void* data, UInt32 dataSize) override
 	{
+		if (scope == kAudioUnitScope_Global && element == 0 && propertyID == kVIZRUserLabelProperty &&
+			data != nullptr && dataSize == sizeof(CFStringRef)) {
+			labelState_.setUser(*static_cast<CFStringRef const*>(data));
+			PropertyChanged(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0);
+			return noErr;
+		}
 		if (propertyID == kAudioUnitProperty_MIDIOutputCallback && scope == kAudioUnitScope_Global && element == 0) {
 			if (dataSize != sizeof(AUMIDIOutputCallbackStruct)) { return kAudioUnitErr_InvalidPropertyValue; }
 			std::memcpy(&outputCallback_, data, sizeof(outputCallback_));
@@ -240,48 +363,43 @@ public:
 		if (scope == kAudioUnitScope_Global && element == 0 && data != nullptr && dataSize == sizeof(CFStringRef) &&
 			(propertyID == kAudioUnitProperty_ContextName || propertyID == kAudioUnitProperty_NickName)) {
 			const auto name = *static_cast<CFStringRef const*>(data);
-			if (propertyID == kAudioUnitProperty_ContextName) {
-				hasContextName_ = name != nullptr;
-				updateLabel(telemetry_, name);
-			} else if (!hasContextName_) {
-				updateLabel(telemetry_, name);
-			}
+			labelState_.setHost(name, propertyID == kAudioUnitProperty_ContextName);
 			return noErr;
 		}
 		return AUBase::SetProperty(propertyID, scope, element, data, dataSize);
+	}
+
+	OSStatus SaveState(CFPropertyListRef* outData) override
+	{
+		const auto result = AUBase::SaveState(outData);
+		if (result == noErr && outData != nullptr && *outData != nullptr && CFGetTypeID(*outData) == CFDictionaryGetTypeID()) {
+			auto mutableState = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)*outData);
+			if (mutableState != nullptr) {
+				labelState_.saveTo(mutableState);
+				CFRelease(*outData);
+				*outData = mutableState;
+			}
+		}
+		return result;
+	}
+
+	OSStatus RestoreState(CFPropertyListRef state) override
+	{
+		const auto result = AUBase::RestoreState(state);
+		if (result == noErr && state != nullptr && CFGetTypeID(state) == CFDictionaryGetTypeID())
+			labelState_.restoreFrom((CFDictionaryRef)state);
+		return result;
 	}
 
 	OSStatus Render(AudioUnitRenderActionFlags&, const AudioTimeStamp& timeStamp, UInt32) AUSDK_RTSAFE override
 	{
 		const AudioStreamBasicDescription streamFormat = GetStreamFormat(kAudioUnitScope_Output, 0);
 		const double sampleRate = streamFormat.mSampleRate > 1.0 ? streamFormat.mSampleRate : 44100.0;
-		double beat = currentBeat_.load(std::memory_order_relaxed);
-		double tempo = currentTempo_.load(std::memory_order_relaxed);
-		Boolean playing = false;
-		Boolean transportChanged = false;
-		Boolean cycling = false;
-		double timelineSample = 0.0;
-		double cycleStart = 0.0;
-		double cycleEnd = 0.0;
-		const bool hasBeat = CallHostBeatAndTempo(&beat, &tempo) == noErr;
-		const bool hasTransport = CallHostTransportState(&playing, &transportChanged, &timelineSample,
-			&cycling, &cycleStart, &cycleEnd) == noErr;
-		if (!hasBeat) {
-			const double samplePosition = (timeStamp.mFlags & kAudioTimeStampSampleTimeValid) != 0U ? timeStamp.mSampleTime : timelineSample;
-			beat = samplePosition * tempo / (60.0 * sampleRate);
-		}
-		if (!hasTransport) { playing = (timeStamp.mFlags & kAudioTimeStampSampleTimeValid) != 0U; }
-		const auto studioClock = visualizer::logic::gRegistry.transportClock(mach_continuous_time(), hostTicksToSeconds_);
-		if (studioClock.valid) {
-			beat = studioClock.beat;
-			tempo = studioClock.tempo;
-			playing = studioClock.playing;
-		}
-		currentBeat_.store(beat, std::memory_order_relaxed);
-		currentTempo_.store(tempo > 1.0 ? tempo : 120.0, std::memory_order_relaxed);
 		sampleRate_.store(sampleRate, std::memory_order_relaxed);
-		beatAnchorHostTime_.store(mach_continuous_time(), std::memory_order_relaxed);
-		const bool isPlaying = playing != false;
+		const auto studioClock = updateTransportClockFromHost(mach_continuous_time(), &timeStamp);
+		const double beat = studioClock.valid ? studioClock.beat : currentBeat_.load(std::memory_order_relaxed);
+		const double tempo = studioClock.valid ? studioClock.tempo : currentTempo_.load(std::memory_order_relaxed);
+		const bool isPlaying = studioClock.valid ? studioClock.playing : lastClockPlaying_.load(std::memory_order_relaxed);
 		// MIDIEvent already records each note against the shared monotonic visual
 		// clock. Never clear or republish the queue at a transport boundary: Logic
 		// may deliver the first events before its Play callback, which previously
@@ -314,6 +432,63 @@ public:
 	}
 
 private:
+	visualizer::logic::TransportClockSnapshot updateTransportClockFromHost(
+		std::uint64_t now, const AudioTimeStamp* timeStamp) noexcept
+	{
+		double beat = currentBeat_.load(std::memory_order_relaxed);
+		double tempo = currentTempo_.load(std::memory_order_relaxed);
+		Boolean playing = lastClockPlaying_.load(std::memory_order_relaxed);
+		Boolean transportChanged = false;
+		Boolean cycling = false;
+		double timelineSample = 0.0;
+		double cycleStart = 0.0;
+		double cycleEnd = 0.0;
+		const bool hasBeat = CallHostBeatAndTempo(&beat, &tempo) == noErr;
+		const bool hasTransport = CallHostTransportState(&playing, &transportChanged, &timelineSample,
+			&cycling, &cycleStart, &cycleEnd) == noErr;
+		const double sampleRate = std::max(sampleRate_.load(std::memory_order_relaxed), 1.0);
+		if (!hasBeat) {
+			if (hasTransport) {
+				beat = timelineSample * tempo / (60.0 * sampleRate);
+			} else if (timeStamp != nullptr && (timeStamp->mFlags & kAudioTimeStampSampleTimeValid) != 0U) {
+				beat = timeStamp->mSampleTime * tempo / (60.0 * sampleRate);
+			} else {
+				const std::uint64_t anchor = beatAnchorHostTime_.load(std::memory_order_relaxed);
+				const double elapsed = now >= anchor ? static_cast<double>(now - anchor) * hostTicksToSeconds_ : 0.0;
+				if (playing != false) { beat += elapsed * tempo / 60.0; }
+			}
+		}
+		const bool wasInitialized = clockInitialized_.load(std::memory_order_relaxed);
+		const bool wasPlaying = lastClockPlaying_.load(std::memory_order_relaxed);
+		const std::uint64_t previousHostTime = lastClockHostTime_.load(std::memory_order_relaxed);
+		const double elapsedSincePrevious = now >= previousHostTime
+			? static_cast<double>(now - previousHostTime) * hostTicksToSeconds_ : 0.0;
+		const double expectedBeat = lastClockBeat_.load(std::memory_order_relaxed) +
+			(wasPlaying ? elapsedSincePrevious * lastClockTempo_.load(std::memory_order_relaxed) / 60.0 : 0.0);
+		const bool isPlaying = playing != false;
+		const bool discontinuity = !wasInitialized || transportChanged != false || isPlaying != wasPlaying ||
+			(hasBeat && isPlaying && std::abs(beat - expectedBeat) > 0.5);
+		visualizer::logic::gRegistry.publishTransportClock(beat, tempo, isPlaying, now,
+			hostTicksToSeconds_, discontinuity);
+		auto clock = visualizer::logic::gRegistry.transportClock(now, hostTicksToSeconds_);
+		if (!clock.valid) {
+			clock.beat = beat;
+			clock.tempo = tempo > 1.0 ? tempo : 120.0;
+			clock.playing = isPlaying;
+			clock.hostTime = now;
+			clock.valid = true;
+		}
+		currentBeat_.store(clock.beat, std::memory_order_relaxed);
+		currentTempo_.store(clock.tempo, std::memory_order_relaxed);
+		beatAnchorHostTime_.store(now, std::memory_order_relaxed);
+		lastClockBeat_.store(beat, std::memory_order_relaxed);
+		lastClockTempo_.store(tempo > 1.0 ? tempo : 120.0, std::memory_order_relaxed);
+		lastClockPlaying_.store(isPlaying, std::memory_order_relaxed);
+		lastClockHostTime_.store(now, std::memory_order_relaxed);
+		clockInitialized_.store(true, std::memory_order_relaxed);
+		return clock;
+	}
+
 	struct Event { UInt8 status; UInt8 data1; UInt8 data2; UInt8 length; UInt32 offset; UInt64 sequence; };
 	static constexpr UInt32 kQueueCapacity = 512;
 	std::array<Event, kQueueCapacity> events_{};
@@ -324,10 +499,15 @@ private:
 	std::atomic<double> currentTempo_{ 120.0 };
 	std::atomic<double> sampleRate_{ 44100.0 };
 	std::atomic<std::uint64_t> beatAnchorHostTime_{ 0 };
+	std::atomic<double> lastClockBeat_{ 0.0 };
+	std::atomic<double> lastClockTempo_{ 120.0 };
+	std::atomic<std::uint64_t> lastClockHostTime_{ 0 };
+	std::atomic<bool> lastClockPlaying_{ false };
+	std::atomic<bool> clockInitialized_{ false };
 	double hostTicksToSeconds_{ 1.0e-9 };
 	AUMIDIOutputCallbackStruct outputCallback_{};
-	bool hasContextName_{ false };
 	SourceWriter telemetry_{ SignalType::MIDI, "MIDI Source" };
+	SourceLabelState labelState_{ telemetry_, "MIDI Source" };
 };
 
 class VisualizerStudioMaster final : public ausdk::AUEffectBase {
@@ -408,12 +588,7 @@ public:
 			return noErr;
 		}
 		if (propertyID == kAudioUnitProperty_CocoaUI && scope == kAudioUnitScope_Global && element == 0) {
-			auto* viewInfo = static_cast<AudioUnitCocoaViewInfo*>(data);
-			CFBundleRef bundle = suiteBundle();
-			if (bundle == nullptr) { return kAudioUnitErr_InvalidProperty; }
-			viewInfo->mCocoaAUViewBundleLocation = CFBundleCopyBundleURL(bundle);
-			viewInfo->mCocoaAUViewClass[0] = reinterpret_cast<CFStringRef>(CFRetain(CFSTR("VIZRVisualizerViewFactory")));
-			return noErr;
+				return writeCocoaViewInfo(data, CFSTR("VIZRVisualizerViewFactory"));
 		}
 		return AUEffectBase::GetProperty(propertyID, scope, element, data);
 	}
